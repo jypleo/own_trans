@@ -94,7 +94,7 @@ for (const [suffix, stage] of [['/login', 'login'], ['/getSubscribe', 'subscript
 }
 
 for (const url of ['https://evil.example/sub', 'https://subscription.provider.example:444/sub', 'https://user:pass@subscription.provider.example/sub',
-  'file:///tmp/private', 'https://subscription.provider.example/sub#frag', 'http://subscription.provider.example:443/sub', 'https://subscription.provider.example/sub\n']) {
+  'file:///tmp/private', 'https://subscription.provider.example/sub#frag', 'https://subscription.provider.example/sub\n']) {
   test('unsafe subscription URL rejected: ' + url.replace(/\/sub.*/, ''), () => {
     assert.throws(() => subscriptionUrl(url, settings(env)), SafeError);
   });
@@ -241,7 +241,6 @@ const invalidSubscriptionCases = [
   ['credentials', 'https://USER_SECRET:PASS_SECRET@subscription.provider.example/PRIVATE_PATH?token=SUB_SECRET', 'invalid_subscription_url_credentials_not_allowed'],
   ['fragment', 'https://subscription.provider.example/PRIVATE_PATH?token=SUB_SECRET#FRAGMENT_SECRET', 'invalid_subscription_url_fragment_not_allowed'],
   ['HTTPS port', 'https://subscription.provider.example:8443/PRIVATE_PATH?token=SUB_SECRET', 'invalid_subscription_url_port_not_supported'],
-  ['HTTP port', 'http://subscription.provider.example:443/PRIVATE_PATH?token=SUB_SECRET', 'invalid_subscription_url_port_not_supported'],
   ['host', 'https://UNLISTED_SECRET.example/PRIVATE_PATH?token=SUB_SECRET', 'subscription_host_not_allowlisted'],
 ];
 for (const [label, value, code] of invalidSubscriptionCases) {
@@ -266,6 +265,7 @@ test('subscription URL diagnostics preserve allowed URLs and same-host HTTPS upg
   for (const value of ['https://subscription.provider.example/sub?token=x',
     'https://subscription.provider.example:443/sub?token=x',
     'http://subscription.provider.example/sub?token=x',
+    'http://subscription.provider.example:443/sub?token=x',
     'http://subscription.provider.example:80/sub?token=x']) {
     assert.equal(subscriptionUrl(value, config), 'https://subscription.provider.example/sub?token=x');
   }
@@ -342,4 +342,51 @@ test('probe errors retain only safe partial diagnostics', async () => {
   const raw = JSON.stringify(result);
   assert.ok(!raw.includes(UUID));
   assert.ok(!raw.includes('SUB_SECRET'));
+});
+
+test('port failure probe exposes only allowlisted target metadata, never URL secrets', async () => {
+  const calls = [];
+  const worker = createWorker(fakeFetch(calls, url => url.endsWith('/getSubscribe')
+    ? Response.json({ data: { uuid: UUID, subscribe_url: 'https://subscription.provider.example:8443/PRIVATE_PATH?token=SUB_SECRET' } }) : null));
+  const response = await worker.fetch(req('/probe', env.SUBSCRIPTION_TOKEN, 'POST'), env);
+  const data = await response.json();
+  assert.equal(response.status, 503);
+  assert.deepEqual(data.diagnostics.subscription_target, { scheme: 'https', hostname: 'subscription.provider.example', port: 8443 });
+  assert.equal(calls.length, 3);
+  assert.ok(!JSON.stringify(data).includes('SUB_SECRET'));
+  assert.ok(!JSON.stringify(data).includes('PRIVATE_PATH'));
+});
+
+test('explicit HTTPS port allowlist permits download without forwarding account authorization', async () => {
+  const calls = [];
+  const worker = createWorker(fakeFetch(calls, url => url.endsWith('/getSubscribe')
+    ? Response.json({ data: { uuid: UUID, subscribe_url: 'https://subscription.provider.example:8443/sub?token=SUB_SECRET' } }) : null));
+  const response = await worker.fetch(req(), { ...env, SUBSCRIPTION_ALLOWED_PORTS: '443,8443' });
+  assert.equal(response.status, 200);
+  assert.equal(calls.length, 4);
+  assert.match(calls[3].url, /^https:\/\/subscription\.provider\.example:8443\//);
+  assert.equal(calls[3].options.headers.Authorization, undefined);
+  assert.equal(calls[3].options.headers.Cookie, undefined);
+  assert.throws(() => subscriptionUrl('https://evil.example:8443/sub', settings({ ...env, SUBSCRIPTION_ALLOWED_PORTS: '443,8443' })), SafeError);
+});
+
+for (const ports of ['', '0', '65536', '443,', '443,*', '443,abc', '4.43', '0443', '443\n8443']) {
+  test('invalid port allowlist rejected: ' + JSON.stringify(ports), () => {
+    assert.throws(() => settings({ ...env, SUBSCRIPTION_ALLOWED_PORTS: ports }), { message: 'invalid_subscription_allowed_ports' });
+  });
+}
+
+for (const value of ['http://subscription.provider.example:8443/sub', 'https://subscription.provider.example:8443/sub']) {
+  test('allowlisted custom port always uses HTTPS: ' + value, () => {
+    assert.equal(subscriptionUrl(value, settings({ ...env, SUBSCRIPTION_ALLOWED_PORTS: '443,8443' })), 'https://subscription.provider.example:8443/sub');
+  });
+}
+test('untrusted hosts and credential-bearing URLs do not expose target metadata', async () => {
+  for (const value of ['https://UNLISTED_SECRET.example:8443/PRIVATE_PATH', 'https://USER_SECRET:PASS_SECRET@subscription.provider.example:8443/sub']) {
+    const worker = createWorker(fakeFetch([], url => url.endsWith('/getSubscribe') ? Response.json({ data: { uuid: UUID, subscribe_url: value } }) : null));
+    const response = await worker.fetch(req('/probe', env.SUBSCRIPTION_TOKEN, 'POST'), env);
+    const data = await response.json();
+    assert.equal(data.diagnostics.subscription_target, undefined);
+    for (const secret of ['UNLISTED_SECRET', 'USER_SECRET', 'PASS_SECRET', 'PRIVATE_PATH']) assert.ok(!JSON.stringify(data).includes(secret));
+  }
 });

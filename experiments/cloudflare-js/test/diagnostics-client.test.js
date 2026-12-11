@@ -98,3 +98,18 @@ test('stop cancels in-flight waiting and does not initiate the rest of a batch',
   assert.equal(h.els.run.disabled, false);
   assert.ok(!h.els.report.textContent.includes('SECRET_RAW'));
 });
+
+test('target diagnostics retain only scheme hostname port and reject injected URL values', async () => {
+  for (const hostname of ['subscription.provider.example', 'subscription.provider.example/PRIVATE_PATH?token=SECRET']) {
+    const h = harness(() => Response.json({ error: 'invalid_subscription_url_port_not_supported', diagnostics: {
+      subscription_target: { scheme: 'https', hostname, port: 8443, url: 'SECRET', token: 'SECRET' },
+    } }, { status: 503 }));
+    h.els.token.value = 'TOKEN_SECRET';
+    await h.els.run.click();
+    await h.els.copy.click();
+    const target = h.report().results[0].diagnostics.subscription_target;
+    if (hostname.includes('/')) assert.equal(target, undefined);
+    else assert.deepEqual(target, { scheme: 'https', hostname, port: 8443 });
+    assert.ok(!h.copied[0].includes('SECRET'));
+  }
+});

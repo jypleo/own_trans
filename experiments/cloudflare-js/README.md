@@ -50,6 +50,7 @@ npx wrangler secret put PROVIDER_USER_AGENT
 | `PROVIDER_EMAIL` | 现有 Docker 的供应商登录邮箱 |
 | `PROVIDER_PASSWORD` | 同一账号的密码 |
 | `PROVIDER_API_BASE` | 同 Docker 的完整 HTTPS API origin，不带 `/api/v1/...` 路径 |
+| `SUBSCRIPTION_ALLOWED_PORTS` | 可选，订阅下载 HTTPS 端口白名单，逗号分隔；默认 `443`。确认端口后才添加，如 `443,8443`，不是 Worker 反代端口。建议保存为 Secret，避免后续部署覆盖 |
 | `SUBSCRIPTION_ALLOWED_HOSTS` | 同 Docker 的订阅下载域名白名单，逗号分隔，不带协议、路径或端口 |
 | `SUBSCRIPTION_TOKEN` | 建议另生成一个独立随机 Token，至少 32 位可打印 ASCII 字符；它不是登录授权或供应商订阅令牌 |
 | `PROVIDER_USER_AGENT` | 使用 Docker 中已验证可用的值；若省略，默认实验标识可能被供应商拒绝 |
@@ -145,7 +146,7 @@ unset TOKEN
 
 ## 6. 订阅地址校验的脱敏错误码
 
-这组错误来自上游 `getSubscribe` 返回的 `subscribe_url`，不是访问 Worker 的 Token 链接。接口仍返回 HTTP 503 和固定 `error` 字段；不会附加地址、域名、端口值、路径、参数、令牌或原始异常信息。
+这组错误来自上游 `getSubscribe` 返回的 `subscribe_url`，不是访问 Worker 的 Token 链接。接口仍返回 HTTP 503 和固定 `error` 字段；普通订阅错误不会附加地址、域名、端口值、路径、参数、令牌或原始异常信息。仅 Bearer 授权的 `/probe` 在协议、凭据、fragment 和域名检查通过后，返回 `diagnostics.subscription_target`（`scheme`、`hostname`、`port`）；绝不返回完整 URL、路径或参数。域名必须已在白名单，未受信任域名及内嵌凭据不会显示。
 
 | 错误码 | 原因 |
 | --- | --- |
@@ -158,10 +159,12 @@ unset TOKEN
 | `invalid_subscription_url_scheme_not_supported` | 不是 HTTP / HTTPS |
 | `invalid_subscription_url_credentials_not_allowed` | URL 内嵌账号密码 |
 | `invalid_subscription_url_fragment_not_allowed` | 含非空 fragment |
-| `invalid_subscription_url_port_not_supported` | 使用当前不支持的非默认端口 |
+| `invalid_subscription_url_port_not_supported` | 升级到 HTTPS 后的目标端口未列入 `SUBSCRIPTION_ALLOWED_PORTS` |
 | `subscription_host_not_allowlisted` | 下载域名不在预配置允许列表中（沿用原错误码） |
 
-多个问题同时存在时只报告第一个。默认端口按 URL 标准规范化；HTTP 地址仍只升级到同域名 HTTPS，不实际发送 HTTP 请求。未增加重试、缓存或任何放宽安全限制的逻辑。下次失败时只需分享错误 JSON，切勿分享完整订阅链接或 YAML。
+多个问题同时存在时只报告第一个。默认端口按 URL 标准规范化；HTTP 地址仍只升级到同域名 HTTPS，不实际发送 HTTP 请求。未增加重试或缓存。默认仍仅允许 HTTPS 443；非默认端口必须显式授权，域名白名单仍同时生效。HTTP 默认端口 80 升级为 HTTPS 443；HTTP 显式 443 也升级为 HTTPS 443，其他显式端口升级时保留并检查端口白名单；始终不发送明文请求。诊断字段表示上游原始地址的协议和有效端口（HTTP 默认 80，HTTPS 默认 443），不是完整 URL。
+
+排查步骤：先部署并运行网页串行测试；发生端口失败时复制报告，只核对 `subscription_target`。确认该域名和端口确为服务商下载站点后，在 Worker 运行时增加 Secret `SUBSCRIPTION_ALLOWED_PORTS=443,实际端口` 并部署，再次测试。不知道实际端口时不要猜测、不要填通配符或全部端口。切勿分享完整订阅链接或 YAML。
 
 ## 7. 网页诊断（无需命令行）
 

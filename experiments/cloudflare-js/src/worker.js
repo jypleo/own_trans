@@ -21,11 +21,14 @@ export function settings(env) {
   if (api.protocol !== 'https:' || api.username || api.password || api.port || api.pathname !== '/' || api.search || api.hash || !publicHostname(api.hostname)) fail('invalid_api_base');
   const hosts = (env.SUBSCRIPTION_ALLOWED_HOSTS ?? '').split(',').map(h => h.trim().toLowerCase()).filter(Boolean);
   if (!hosts.length || hosts.some(h => !publicHostname(h))) fail('invalid_subscription_allowed_hosts');
+  const portValues = String(env.SUBSCRIPTION_ALLOWED_PORTS ?? '443').split(',').map(p => p.trim());
+  if (portValues.some(p => !/^[1-9][0-9]{0,4}$/.test(p) || Number(p) > 65535)) fail('invalid_subscription_allowed_ports');
+  const ports = [...new Set(portValues.map(Number))];
   const timeout = Number(env.UPSTREAM_TIMEOUT_SECONDS ?? 120);
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 180) fail('invalid_upstream_timeout');
   const ua = env.PROVIDER_USER_AGENT ?? 'own-trans-js-experiment/0.1';
   if (!ua || ua.length > 256 || !/^[\x20-\x7e]+$/.test(ua)) fail('invalid_provider_user_agent');
-  return { token, api: api.origin, hosts, timeout, ua };
+  return { token, api: api.origin, hosts, ports, timeout, ua };
 }
 
 export function authorized(request, config, queryAllowed) {
@@ -43,7 +46,7 @@ export function authorized(request, config, queryAllowed) {
   return timingSafeEqual(hash(candidate), hash(config.token));
 }
 
-export function subscriptionUrl(value, config) {
+export function subscriptionUrl(value, config, onTarget = () => {}) {
   // Fixed reason codes only: never include the upstream value, host, port or token.
   if (value === undefined || value === null || value === '') fail('invalid_subscription_url_missing');
   if (typeof value !== 'string') fail('invalid_subscription_url_invalid_type');
@@ -55,10 +58,13 @@ export function subscriptionUrl(value, config) {
   if (!['http:', 'https:'].includes(url.protocol)) fail('invalid_subscription_url_scheme_not_supported');
   if (url.username || url.password) fail('invalid_subscription_url_credentials_not_allowed');
   if (url.hash) fail('invalid_subscription_url_fragment_not_allowed');
-  if (url.port) fail('invalid_subscription_url_port_not_supported');
   if (!config.hosts.includes(url.hostname.toLowerCase())) fail('subscription_host_not_allowlisted');
+  // Only expose validated allowlisted target fields, never arbitrary upstream strings.
+  onTarget({ scheme: url.protocol.slice(0, -1), hostname: url.hostname.toLowerCase(),
+    port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)) });
   // Same-host upgrade, exactly as Docker: no plaintext request or redirects.
   url.protocol = 'https:';
+  if (!config.ports.includes(Number(url.port || 443))) fail('invalid_subscription_url_port_not_supported');
   return url.href;
 }
 
@@ -87,11 +93,12 @@ async function boundedBody(response, limit) {
 export async function generate(env, config, fetcher = fetch, mode = 'full') {
   text(env.PROVIDER_EMAIL); text(env.PROVIDER_PASSWORD);
   const stages = {}, timings = {}, upstreamBytes = {}, completed = [];
-  let activeStage = 'login', inputBytes = 0, outputBytes = 0, report;
+  let activeStage = 'login', inputBytes = 0, outputBytes = 0, report, subscriptionTarget;
   const snapshot = () => ({ engine: 'event-yaml-v2', mode, active_stage: activeStage,
     completed_stages: [...completed], stages: { ...stages }, timings: { ...timings },
     upstream_bytes: { ...upstreamBytes }, input_bytes: inputBytes, output_bytes: outputBytes,
     ...(report ? { report } : {}),
+    ...(subscriptionTarget ? { subscription_target: { ...subscriptionTarget } } : {}),
     timing_note: 'wall-clock durations, NOT Cloudflare billed CPU time; compute timings may be zero in Workers' });
   async function read(stage, url, { auth, body, subscription = false } = {}) {
     activeStage = stage;
@@ -143,7 +150,7 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
     const nodes = await read('node_list', config.api + '/api/v1/user/server/fetch', { auth: login.auth_data });
     if (!object(info)) fail('invalid_subscription_info');
     activeStage = 'subscription_url_validation';
-    const downloadUrl = subscriptionUrl(info.subscribe_url, config);
+    const downloadUrl = subscriptionUrl(info.subscribe_url, config, target => { subscriptionTarget = target; });
     completed.push('subscription_url_validation');
     const raw = await read('subscription_download', downloadUrl, { subscription: true });
     inputBytes = Buffer.byteLength(raw);
