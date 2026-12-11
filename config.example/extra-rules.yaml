@@ -1,0 +1,5 @@
+# Rules are prepended before official rules, in this order. Do not add MATCH here.
+rules: []
+# rules:
+#   - "DOMAIN-SUFFIX,example.org,🚀 节点选择"
+#   - "DOMAIN-SUFFIX,example.net,DIRECT"
