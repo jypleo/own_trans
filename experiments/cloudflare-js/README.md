@@ -6,7 +6,8 @@
 - `/subscription.yaml` 返回完整配置（缓存命中时响应头 `X-Subscription-Source: edge-cache`）；`POST /probe` 始终执行实时四阶段全过程（不走缓存），仅返回脱敏计数和分阶段耗时。
 - 补全逻辑移植自 Python：AnyTLS、Trojan、AES SS2022（含父节点）、标准 TLS/Reality、同名节点账户凭据核对。未知缺失协议会明确失败，绝不静默少节点。
 - 保留官方 DNS/规则/节点/其他设置；「漏网之鱼」「微软服务」「苹果服务」默认全球直连。
-- **实验暂不包含额外 VLESS/Hysteria2 分享链接文件、额外规则编辑、管理页面、自动部署。** 官方订阅里已有的 VLESS/Hysteria2 等节点原样保留。验证可行后再移植这些功能。
+- 支持通过加密 Secrets `EXTRA_NODES_YAML` 与 `EXTRA_RULES_YAML` 配置自定义节点（`vless://`、`hysteria2://` 分享链接、原生 Mihomo `proxies` 字典及自定义策略组）与前置自定义规则，预编译结果在内存中缓存且保留官方数千条规则的零物化直通。
+- **暂不包含后台管理页面、自动部署。** 官方订阅里已有的 VLESS/Hysteria2 等节点原样保留。
 - 不访问或修改 NAS，也不修改 Docker 镜像入口。可以使用另一个 Worker 名称/域名并行测试。
 
 ## 1. 本地安装和离线验证
@@ -54,6 +55,8 @@ npx wrangler secret put PROVIDER_USER_AGENT
 | `SUBSCRIPTION_TOKEN` | 建议另生成一个独立随机 Token，至少 32 位可打印 ASCII 字符；它不是登录授权或供应商订阅令牌 |
 | `PROVIDER_USER_AGENT` | 使用 Docker 中已验证可用的值；若省略，默认实验标识可能被供应商拒绝 |
 | `CACHE_TTL_SECONDS` | 短时边缘缓存有效期（`0`–`3600` 秒）：**默认开启，为 `180` 秒（3 分钟）**，利用 `caches.default` 缓存最终生成的 YAML（仅鉴权后读取，`/probe` 始终实时；设为 `0` 可关闭缓存） |
+| `EXTRA_NODES_YAML` | 可选：自定义节点与策略组 YAML（与 Docker 版 `extra-nodes.yaml` 相同，额外支持 `proxies:` 原始 Mihomo 节点字典）；含节点密码/UUID，**请选 Secret 类型** |
+| `EXTRA_RULES_YAML` | 可选：自定义前置规则 YAML（与 Docker 版 `extra-rules.yaml` 相同，按顺序前置到官方规则顶部并自动去重）；可设为 Secret 类型 |
 
 可以在 Cloudflare 网页的 Worker → Settings → Variables and Secrets 页面设置，类型选 **Secret**，不是普通明文变量。
 
@@ -255,3 +258,66 @@ node --cpu-prof --cpu-prof-dir=/tmp scripts/profile-local.js parse
 | 单引号 | 2.222 ms | 0.902 ms |
 
 `npm run bench` 3,501 条规则本地 CPU 中位数从约 2.16 ms 降至 0.79 ms（其中 `merge` 0.21 → 0.02 ms，`serialize` 1.15 → 0.25 ms）。以上仍为本机 Node 合成热基准，不代表 Cloudflare 计费 CPU。
+
+## 11. 自定义节点与自定义规则（Cloudflare Secrets 配置指南）
+
+无需绑定 KV，直接通过两个可选 Secret **`EXTRA_NODES_YAML`** 和 **`EXTRA_RULES_YAML`** 即可实现与 Docker 版一致的自定义节点与前置分流规则（不填或空白时跳过，零额外开销）：
+
+### 1. 在哪里填写 / 修改？
+
+* **方式一（推荐，网页直接粘贴）**：
+  进入 Cloudflare 控制台 → **Workers & Pages** → 选择你的 Worker → **Settings** → **Variables and Secrets** → 点击 **Add**，类型选择 **Secret**，名称填 `EXTRA_NODES_YAML`（或 `EXTRA_RULES_YAML`），将下方多行 YAML 直接粘贴进输入框并点击 **Deploy / Save**。保存后会立即创建新版本并**自动使旧的 180 秒边缘缓存失效**，客户端下次刷新即刻生效。
+* **方式二（命令行从本地私密文件上传，切勿把私密文件提交 Git）**：
+  ```bash
+  npx wrangler secret put EXTRA_NODES_YAML < /path/to/my-extra-nodes.yaml
+  npx wrangler secret put EXTRA_RULES_YAML < /path/to/my-extra-rules.yaml
+  ```
+
+### 2. `EXTRA_NODES_YAML` 格式示例
+
+完全兼容 Docker 版 `config/extra-nodes.yaml`，并额外支持直接编写现成的 Mihomo `proxies:` 节点字典：
+
+```yaml
+# 1) VLESS / Hysteria2 (hy2) 分享链接（可选，支持纯字符串或带自定义名称的对象）
+links:
+  - "vless://你的UUID@vless.example.com:443?type=tcp&security=tls&sni=vless.example.com#自建VLESS"
+  - name: "回家 HY2"
+    link: "hysteria2://你的密码@hy2.example.com:8443/?sni=hy2.example.com"
+
+# 2) 直接写现成的 Mihomo 节点对象（可选，支持 anytls / ss / trojan / socks5 / wireguard 等任意协议）
+proxies:
+  - name: "自建 AnyTLS"
+    type: anytls
+    server: anytls.example.com
+    port: 443
+    password: "你的密码"
+    udp: true
+
+# 3) 新增节点自动加入的目标 select 策略组（默认 "🚀 节点选择"）
+target-groups:
+  - "🏠 自建节点"
+
+# 4) 新建策略组（需含 type）或向已有策略组追加成员（仅填 name 和 proxies）
+proxy-groups:
+  - name: "🏠 自建节点"
+    type: select
+    proxies: [DIRECT]
+  - name: "🚀 节点选择"
+    proxies: ["🏠 自建节点"]
+```
+
+### 3. `EXTRA_RULES_YAML` 格式示例
+
+完全兼容 Docker 版 `config/extra-rules.yaml`（按顺序插入到官方规则最顶部并自动去重；禁止写 `MATCH` 以免屏蔽官方规则；策略必须指向已存在的策略组、节点或 `DIRECT`/`REJECT`）：
+
+```yaml
+rules:
+  - "DOMAIN-SUFFIX,nas.myhome.example,🏠 自建节点"
+  - "IP-CIDR,192.168.50.0/24,回家 HY2,no-resolve"
+  - "DOMAIN-KEYWORD,internal-corp,DIRECT"
+```
+
+### 4. 验证与低 CPU 保障
+
+- **快速校验**：保存后打开 `/diagnostics` 页面点击「运行一次」，若报告成功且 `report` 中显示 `"extra_nodes": N, "extra_rules": M`，即代表全部自定义配置已合并生效；若语法或链接参数有误，会在发起上游登录前（`active_stage: "extra_config"`）或合并阶段直接给出精确到第几项的脱敏错误码（如 `extra_nodes_item_2_...`），不触发上游登录风控。
+- **CPU 表现**：两个 YAML 在 Isolate 内存中按文本自动缓存预编译结果，且前置规则直接拼接在已校验的官方 `rules:` 文本块头部，数千条官方规则依然保持零数组物化、零 `JSON.stringify` 原文直通。

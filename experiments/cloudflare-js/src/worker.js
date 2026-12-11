@@ -1,6 +1,7 @@
 import { timingSafeEqual, createHash } from 'node:crypto';
 import { readBoundedText } from './body.js';
 import { diagnosticAsset } from './diagnostics-page.js';
+import { compileExtraNodes, compileExtraRules, applyExtras } from './extra.js';
 import {
   ENGINE, SafeError, fail, object, text, parseIPv4, publicHostname, encodeUtf8, parseYaml, buildComplete, serialize,
 } from './core.js';
@@ -105,12 +106,15 @@ export function authorized(request, config, queryAllowed, parsedUrl = new URL(re
 
 let cachedEdgeKeyEntry = null;
 
-// Private synthetic cache key derived from secret, provider & TTL fingerprint; never embeds raw secrets.
+// Private synthetic cache key derived from secret, provider, extras & TTL fingerprint; never embeds raw secrets.
 function buildEdgeCacheRequest(env, config) {
   const email = String(env.PROVIDER_EMAIL ?? '');
   const password = String(env.PROVIDER_PASSWORD ?? '');
+  const extraNodes = String(env.EXTRA_NODES_YAML ?? '');
+  const extraRules = String(env.EXTRA_RULES_YAML ?? '');
   if (!cachedEdgeKeyEntry || cachedEdgeKeyEntry.config !== config
-    || cachedEdgeKeyEntry.email !== email || cachedEdgeKeyEntry.password !== password) {
+    || cachedEdgeKeyEntry.email !== email || cachedEdgeKeyEntry.password !== password
+    || cachedEdgeKeyEntry.extraNodes !== extraNodes || cachedEdgeKeyEntry.extraRules !== extraRules) {
     const fingerprint = createHash('sha256')
       // Invalidate entries generated before provider HTTP URLs were preserved.
       .update(ENGINE).update('\0provider-scheme-v1')
@@ -122,9 +126,11 @@ function buildEdgeCacheRequest(env, config) {
       .update('\0').update(config.ports.join(','))
       .update('\0').update(config.ua)
       .update('\0').update(String(config.cacheTtl))
+      .update('\0').update(extraNodes)
+      .update('\0').update(extraRules)
       .digest('hex');
     cachedEdgeKeyEntry = {
-      config, email, password,
+      config, email, password, extraNodes, extraRules,
       url: 'https://cache.own-trans.internal/v1/subscription/' + fingerprint,
     };
   }
@@ -221,6 +227,11 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
     } finally { clearTimeout(timer); timings[stage + '_wall_ms'] = (timings[stage + '_wall_ms'] ?? 0) + (performance.now() - start); }
   }
   try {
+    // 发起上游登录前先校验并缓存 EXTRA_NODES_YAML 与 EXTRA_RULES_YAML，配置有误时 0 网络请求快速失败
+    activeStage = 'extra_config';
+    const extraNodesSpec = compileExtraNodes(env.EXTRA_NODES_YAML);
+    const extraRulesSpec = compileExtraRules(env.EXTRA_RULES_YAML);
+
     const login = await read('login', config.api + '/api/v1/passport/auth/login', {
       body: { email: env.PROVIDER_EMAIL, password: env.PROVIDER_PASSWORD },
     });
@@ -275,9 +286,15 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
     activeStage = 'node_merge';
     start = performance.now();
     const built = buildComplete(info.uuid, nodes, official);
-    const full = built.config; report = built.report;
+    const full = built.config;
+    const extraCounts = applyExtras(full, extraNodesSpec, extraRulesSpec);
+    report = {
+      ...built.report,
+      total: full.proxies.length,
+      ...(extraCounts.extra_nodes || extraCounts.extra_rules ? extraCounts : {}),
+    };
     timings.node_merge_wall_ms = performance.now() - start;
-    completed.push('node_merge');
+    completeOnce('node_merge');
     if (mode === 'merge') return { diagnostics: snapshot() };
     activeStage = 'yaml_serialize';
     start = performance.now();

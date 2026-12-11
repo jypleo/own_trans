@@ -9,3 +9,7 @@ SUBSCRIPTION_TOKEN=replace-with-at-least-32-random-ascii-characters
 PROVIDER_USER_AGENT=own-trans-js-experiment/0.1
 # Short-lived PoP edge cache TTL in seconds (0-3600); defaults to 180, set 0 to disable.
 CACHE_TTL_SECONDS=180
+# Optional custom VLESS/Hysteria2 links, raw Mihomo proxies & custom groups (YAML string).
+EXTRA_NODES_YAML=
+# Optional custom prepended Mihomo rules (YAML string).
+EXTRA_RULES_YAML=

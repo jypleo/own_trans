@@ -45,20 +45,24 @@ export const CLIENT_JS = String.raw`(function diagnosticClient() {
     invalid_subscription_url_port_not_supported: '订阅地址端口不受支持',
     invalid_subscription_url_host_not_public: '下载地址不是允许的公网域名格式',
     subscription_host_not_allowlisted: '下载域名不在允许列表',
+    extra_node_name_conflict: '自定义节点与现有节点或策略组重名',
+    extra_match_would_shadow_official_rules: '自定义规则不允许添加 MATCH',
+    target_select_group_not_found: '未找到自定义节点指定的目标 select 策略组',
+    invalid_extra_rule_or_unknown_policy: '自定义规则格式错误或引用了不存在的策略组/节点',
     unauthorized: 'Token 不正确或未提供',
   };
   let controller = null;
   const status = value => { $('status').textContent = value; };
   const n = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
-  const stages = ['login', 'subscription_info', 'node_list', 'subscription_url_validation', 'subscription_download', 'yaml_parse', 'node_merge', 'yaml_serialize'];
-  const reportKeys = ['api_nodes', 'official_nodes', 'added', 'total', 'credential_matches', 'ss2022_derived'];
+  const stages = ['extra_config', 'login', 'subscription_info', 'node_list', 'subscription_url_validation', 'subscription_download', 'yaml_parse', 'node_merge', 'yaml_serialize'];
+  const reportKeys = ['api_nodes', 'official_nodes', 'added', 'extra_nodes', 'extra_rules', 'total', 'credential_matches', 'ss2022_derived'];
   function safeDetails(value) {
     if (!value || typeof value !== 'object') return undefined;
     const out = { timing_note: '墙钟耗时，不是 Cloudflare CPU 时间；计算阶段可能显示 0 ms。' };
     if (['event-yaml-v5-passthrough', 'event-yaml-v4-scan'].includes(value.engine)) out.engine = value.engine;
     if (['trailing-rules', 'strict'].includes(value.yaml_parse_path)) out.yaml_parse_path = value.yaml_parse_path;
     if (stages.includes(value.active_stage)) out.active_stage = value.active_stage;
-    out.completed_stages = Array.isArray(value.completed_stages) ? value.completed_stages.filter(s => stages.includes(s)).slice(0, 8) : [];
+    out.completed_stages = Array.isArray(value.completed_stages) ? value.completed_stages.filter(s => stages.includes(s)).slice(0, 9) : [];
     for (const key of ['input_bytes', 'output_bytes', 'subscription_info_attempts']) {
       if (n(value[key]) !== undefined) out[key] = value[key];
     }
@@ -92,7 +96,7 @@ export const CLIENT_JS = String.raw`(function diagnosticClient() {
     return out;
   }
   function safeError(value) {
-    return typeof value === 'string' && /^(?:invalid_[a-z_]+|upstream_[a-z0-9_]+|subscription_host_not_allowlisted|unauthorized|internal_error|login_missing_authorization|yaml_[a-z_]+|unsupported_[a-z_]+|duplicate_node_name|account_credential_mismatch|no_account_credential_evidence|missing_[a-z_]+|unknown_[a-z_]+|cyclic_group_reference|empty_group|node_or_group_name_conflict|experiment_[a-z_]+)$/.test(value) && value.length <= 160
+    return typeof value === 'string' && /^(?:invalid_[a-z_]+|upstream_[a-z0-9_]+|subscription_host_not_allowlisted|unauthorized|internal_error|login_missing_authorization|yaml_[a-z_]+|unsupported_[a-z_]+|duplicate_node_name|account_credential_mismatch|no_account_credential_evidence|missing_[a-z_]+|unknown_[a-z_]+|cyclic_group_reference|empty_group|node_or_group_name_conflict|experiment_[a-z_]+|extra_[a-z0-9_]+|vless_[a-z_]+|hysteria2_[a-z_]+|conflicting_[a-z_]+|tls_options_without_tls|reality_[a-z_]+|unused_[a-z_]+|expected_nonempty_strings|unbalanced_extra_rule|existing_group_only_accepts_members|new_group_requires_type|target_select_group_not_found)$/.test(value) && value.length <= 160
       ? value : 'unrecognized_error';
   }
   function render() {

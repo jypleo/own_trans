@@ -192,6 +192,40 @@ try {
   assert.equal(shortened.status, 200);
   assert.equal(shortened.headers.get('X-Subscription-Source'), 'live');
   assert.equal(cachedCalls, 10);
-  console.log('workerd caches.default short-lived edge cache, 403 re-poll & TTL fingerprint OK');
+
+  // Verify EXTRA_NODES_YAML (VLESS + HY2 + raw proxy) & EXTRA_RULES_YAML inside real workerd runtime.
+  await cachedMf.setOptions(convertV4MiniflareOptions({
+    modules: true,
+    scriptPath: fileURLToPath(new URL('../dist/worker.js', import.meta.url)),
+    compatibilityDate: '2026-12-11',
+    compatibilityFlags: ['nodejs_compat'],
+    bindings: {
+      PROVIDER_EMAIL: 'synthetic', PROVIDER_PASSWORD: 'synthetic', PROVIDER_API_BASE: 'https://api.provider.example',
+      SUBSCRIPTION_TOKEN: token,
+      EXTRA_NODES_YAML: [
+        'links:',
+        '  - "vless://12345678-1234-4123-8123-123456789abc@vless.example:443?type=tcp&security=tls&sni=vless.example#SmokeVLESS"',
+        '  - name: "SmokeHY2"',
+        '    link: "hy2://pass@hy2.example:8443/?sni=hy2.example"',
+        'proxies:',
+        '  - {name: SmokeRawSS, type: ss, server: ss.example, port: 8388, cipher: aes-256-gcm, password: secret}',
+      ].join('\n'),
+      EXTRA_RULES_YAML: 'rules:\n  - "DOMAIN-SUFFIX,smoke-custom.example,SmokeVLESS"\n',
+    },
+    outboundService: async request => {
+      cachedCalls++;
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/login')) return Response.json({ data: { auth_data: 'Bearer SYNTHETIC_AUTH' } });
+      if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixtures[0].uuid, subscribe_url: 'https://wm1855.999631.xyz/sub?token=synthetic' } });
+      if (url.pathname.endsWith('/fetch')) return Response.json({ data: fixtures[0].nodes });
+      return new Response(stringify(fixtures[0].official));
+    },
+  }));
+  const withExtras = await cachedMf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(withExtras.status, 200);
+  const parsedExtras = parse(await withExtras.text());
+  assert.equal(parsedExtras.rules[0], 'DOMAIN-SUFFIX,smoke-custom.example,SmokeVLESS');
+  assert.deepEqual(parsedExtras.proxies.slice(-3).map(p => p.name), ['SmokeVLESS', 'SmokeHY2', 'SmokeRawSS']);
+  console.log('workerd caches.default, 403 re-poll, TTL fingerprint & extra nodes/rules OK');
   console.log('workerd live-route smoke passed; zero external upstream requests');
 } finally { await cachedMf.dispose(); }

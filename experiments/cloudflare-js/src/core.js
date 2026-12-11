@@ -189,6 +189,11 @@ function trailingRules(raw) {
   catch { return null; }
   if (!Object.hasOwn(value, 'rules') || !Array.isArray(value.rules) || value.rules.length) return null;
   const rawSlice = raw.endsWith('\n') ? raw.slice(offset) : raw.slice(offset) + '\n';
+  attachRawRules(value, rawSlice, indent);
+  return value;
+}
+
+function attachRawRules(target, rawSlice, indent) {
   const prefixLen = indent + 2;
   const lazyGetter = function getRules() {
     const materialized = materializeRules(rawSlice, prefixLen);
@@ -196,10 +201,10 @@ function trailingRules(raw) {
     Object.defineProperty(this, 'rules', { value: materialized, writable: true, enumerable: true, configurable: true });
     return materialized;
   };
-  Object.defineProperty(value, RAW_RULES, {
-    value: { raw: rawSlice, getter: lazyGetter }, writable: true, configurable: true,
+  Object.defineProperty(target, RAW_RULES, {
+    value: { raw: rawSlice, indent, getter: lazyGetter }, writable: true, configurable: true,
   });
-  Object.defineProperty(value, 'rules', {
+  Object.defineProperty(target, 'rules', {
     enumerable: true,
     configurable: true,
     get: lazyGetter,
@@ -208,17 +213,19 @@ function trailingRules(raw) {
       Object.defineProperty(this, 'rules', { value: next, writable: true, enumerable: true, configurable: true });
     },
   });
-  return value;
 }
 
-// Verify that RAW_RULES still belongs to the original untouched enumerable lazy getter.
-// Deleting config.rules or redefining it via Object.defineProperty automatically invalidates passthrough.
-function rawRulesOf(config) {
+// 校验 RAW_RULES 仍绑定在未被删除或重定义的原始惰性枚举属性上
+function rawRulesStateOf(config) {
   if (!object(config)) return null;
   const state = config[RAW_RULES];
   if (!state) return null;
   const desc = Object.getOwnPropertyDescriptor(config, 'rules');
-  return desc && desc.enumerable && desc.get === state.getter ? state.raw : null;
+  return desc && desc.enumerable && desc.get === state.getter ? state : null;
+}
+
+function rawRulesOf(config) {
+  return rawRulesStateOf(config)?.raw ?? null;
 }
 
 export function parseYaml(raw, onPath = () => {}) {
@@ -468,18 +475,76 @@ function copyWithoutRules(config) {
   return hasKeys ? rest : null;
 }
 
+function formatQuotedRuleLine(rule, itemPrefix) {
+  if (NEEDS_JSON_ESCAPE.test(rule)) {
+    return itemPrefix + JSON.stringify(rule).replace(YAML_UNICODE_BREAKS, escapeBreak) + '\n';
+  }
+  return itemPrefix + '"' + rule + '"\n';
+}
+
 function serializeRulesArray(rules) {
   if (!rules.length) return 'rules: []\n';
   let out = 'rules:\n';
-  for (let i = 0; i < rules.length; i++) {
-    const r = rules[i];
-    if (NEEDS_JSON_ESCAPE.test(r)) {
-      out += '  - ' + JSON.stringify(r).replace(YAML_UNICODE_BREAKS, escapeBreak) + '\n';
-    } else {
-      out += '  - "' + r + '"\n';
+  for (let i = 0; i < rules.length; i++) out += formatQuotedRuleLine(rules[i], '  - ');
+  return out;
+}
+
+// 解析单行已校验规则标量，用于直通模式下的精确重复项比对
+function decodeValidatedScalar(rawSlice, sStart, sEnd) {
+  while (sEnd > sStart && rawSlice.charCodeAt(sEnd - 1) === 32) sEnd--;
+  const first = rawSlice.charCodeAt(sStart);
+  if (first === 34) return JSON.parse(rawSlice.slice(sStart, sEnd));
+  if (first === 39) {
+    const inner = rawSlice.slice(sStart + 1, sEnd - 1);
+    return inner.includes("'") ? inner.replaceAll("''", "'") : inner;
+  }
+  return rawSlice.slice(sStart, sEnd);
+}
+
+// 在不物化数千条官方规则的前提下前置自定义规则并精确剔除完全相同的重复规则
+export function prependRules(config, prefixRules) {
+  if (!prefixRules.length) return;
+  const seen = new Set(prefixRules);
+  const state = rawRulesStateOf(config);
+  if (!state) {
+    config.rules = [...prefixRules, ...config.rules.filter(r => !seen.has(r))];
+    return;
+  }
+  const { raw: rawSlice, indent } = state;
+  const itemPrefix = ' '.repeat(indent) + '- ';
+  let prefixBlock = '';
+  for (const r of prefixRules) prefixBlock += formatQuotedRuleLine(r, itemPrefix);
+
+  // 仅当官方规则文本可能包含相同条目（或存在转义写法）时才逐行解码去重
+  let mayOverlap = rawSlice.includes('\\u') || rawSlice.includes("''");
+  if (!mayOverlap) {
+    for (const r of prefixRules) {
+      if (NEEDS_JSON_ESCAPE.test(r) || rawSlice.includes(r)) { mayOverlap = true; break; }
     }
   }
-  return out;
+
+  let body = rawSlice.slice(7);
+  if (mayOverlap) {
+    const kept = [];
+    const prefixLen = indent + 2;
+    let pos = 7;
+    while (pos < rawSlice.length) {
+      let lineEnd = rawSlice.indexOf('\n', pos);
+      if (lineEnd === -1) lineEnd = rawSlice.length;
+      if (pos < lineEnd) {
+        const sStart = pos + prefixLen;
+        if (sStart <= lineEnd && rawSlice.charCodeAt(pos + indent) === 45) {
+          const decoded = decodeValidatedScalar(rawSlice, sStart, lineEnd);
+          if (!seen.has(decoded)) kept.push(rawSlice.slice(pos, lineEnd));
+        } else {
+          kept.push(rawSlice.slice(pos, lineEnd));
+        }
+      }
+      pos = lineEnd + 1;
+    }
+    body = kept.length ? kept.join('\n') + '\n' : '';
+  }
+  attachRawRules(config, 'rules:\n' + prefixBlock + body, indent);
 }
 
 export function serialize(config) {
