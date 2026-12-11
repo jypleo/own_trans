@@ -6,7 +6,7 @@
 - `/subscription.yaml` 返回完整配置（缓存命中时响应头 `X-Subscription-Source: edge-cache`）；`POST /probe` 始终执行实时四阶段全过程（不走缓存），仅返回脱敏计数和分阶段耗时。
 - 补全逻辑移植自 Python：AnyTLS、Trojan、AES SS2022（含父节点）、标准 TLS/Reality、同名节点账户凭据核对。未知缺失协议会明确失败，绝不静默少节点。
 - 保留官方 DNS/规则/节点/其他设置；「漏网之鱼」「微软服务」「苹果服务」默认全球直连。
-- **实验暂不包含额外 VLESS/Hysteria2 分享链接文件、额外规则编辑、管理页面、缓存、自动部署。** 官方订阅里已有的 VLESS/Hysteria2 等节点原样保留。验证可行后再移植这些功能。
+- **实验暂不包含额外 VLESS/Hysteria2 分享链接文件、额外规则编辑、管理页面、自动部署。** 官方订阅里已有的 VLESS/Hysteria2 等节点原样保留。验证可行后再移植这些功能。
 - 不访问或修改 NAS，也不修改 Docker 镜像入口。可以使用另一个 Worker 名称/域名并行测试。
 
 ## 1. 本地安装和离线验证
@@ -49,7 +49,7 @@ npx wrangler secret put PROVIDER_USER_AGENT
 | `PROVIDER_EMAIL` | 现有 Docker 的供应商登录邮箱 |
 | `PROVIDER_PASSWORD` | 同一账号的密码 |
 | `PROVIDER_API_BASE` | 同 Docker 的完整 HTTPS API origin，不带 `/api/v1/...` 路径 |
-| `SUBSCRIPTION_ALLOWED_PORTS` | 可选严格模式：逗号分隔，如 `443,8443`；不填或空白时不限制下载端口，仅发送 HTTPS。非 Worker 反代端口 |
+| `SUBSCRIPTION_ALLOWED_PORTS` | 可选严格模式：逗号分隔，如 `80,443,3690,8443`；不填或空白时不限制下载端口。按官方返回的协议检查有效端口（HTTP 默认 80，HTTPS 默认 443）；非 Worker 反代端口 |
 | `SUBSCRIPTION_ALLOWED_HOSTS` | 可选严格模式：逗号分隔，不带协议、路径或端口；不填或空白时自动使用官方接口返回的公网域名格式地址 |
 | `SUBSCRIPTION_TOKEN` | 建议另生成一个独立随机 Token，至少 32 位可打印 ASCII 字符；它不是登录授权或供应商订阅令牌 |
 | `PROVIDER_USER_AGENT` | 使用 Docker 中已验证可用的值；若省略，默认实验标识可能被供应商拒绝 |
@@ -129,8 +129,9 @@ unset TOKEN
 
 ## 5. 安全与当前边界
 
-- API 仍固定为配置的合法 HTTPS 域名/443。订阅默认自动使用该 API 登录后返回的下载域名和端口；只发送 HTTPS，同主机 HTTP 地址升级，不发送明文请求。显式填写下载白名单变量时仍启用对应限制。
-- 上游重定向一律拒绝；下载不携带 API 的 Authorization、Cookie 或密码；TLS 校验不关闭。
+- API 仍固定为配置的合法 HTTPS 域名/443，账号密码仅通过 HTTPS 提交。订阅使用该 API 登录后返回的下载地址，**保留 HTTP / HTTPS 协议和有效端口，不强制升级或降级**。显式填写下载白名单变量时仍启用对应限制。
+- **HTTP 风险：订阅 URL 中的令牌和返回的完整配置（含节点凭据）会明文传输，可能被链路上的第三方读取或篡改。** 仅在接受服务商 HTTP 链接风险时使用。需要拒绝所有 HTTP 下载的用户不应使用此策略；仅配置端口白名单不能替代协议限制。
+- 上游重定向一律拒绝；下载不携带 API 的 Authorization、Cookie 或登录密码；HTTPS 下载的 TLS 校验不关闭，失败后也不会改用 HTTP 重试。
 - Worker 只使用固定官方 API 登录后返回的下载地址，不提供外部 URL 代理。允许公网 IPv4 字面量；拒绝私网、回环、链路本地、共享地址、文档/基准测试、组播和保留 IPv4 范围，以及全部 IPv6 字面量、本机及常见内网域名后缀。非常规数字 IP 先按 URL 标准规范化再判断。使用 Workers 原生 fetch，不做 DNS 解析/IP 固定：仅校验域名格式，不能保证域名不会解析到私网或发生 DNS 重绑定。隔离环境不等于没有 SSRF 风险；自动模式更信任供应商，建议仅自用，不绑定私人网络能力。
 - 无 KV、无日志输出、不保留原始上游响应。wrangler 配置默认关闭 Workers Observability 日志；仍需检查账户/域名的其他请求日志、代理和监控，避免记录完整 query Token。
 - 下载接口支持 query Token 或 Bearer（两者不能同时存在，重复 Token 拒绝）；诊断仅允许 `POST` + Bearer。无 CORS 授权，不允许陌生网站读取结果。
@@ -159,11 +160,11 @@ unset TOKEN
 | `invalid_subscription_url_scheme_not_supported` | 不是 HTTP / HTTPS |
 | `invalid_subscription_url_credentials_not_allowed` | URL 内嵌账号密码 |
 | `invalid_subscription_url_fragment_not_allowed` | 含非空 fragment |
-| `invalid_subscription_url_port_not_supported` | 升级到 HTTPS 后的目标端口未列入 `SUBSCRIPTION_ALLOWED_PORTS` |
+| `invalid_subscription_url_port_not_supported` | 按官方原协议计算的有效端口未列入 `SUBSCRIPTION_ALLOWED_PORTS` |
 | `invalid_subscription_url_host_not_public` | 非公网域名格式、受限制的 IP 字面量或本机/内网后缀 |
 | `subscription_host_not_allowlisted` | 下载域名不在预配置允许列表中（沿用原错误码） |
 
-多个问题同时存在时只报告第一个。默认端口按 URL 标准规范化；HTTP 地址仍只升级到同域名 HTTPS，不实际发送 HTTP 请求。未增加重试或缓存。默认不维护下载域名和端口白名单；填写可选变量时，域名及端口白名单分别生效。HTTP 默认端口 80 升级为 HTTPS 443；HTTP 显式 443 也升级为 HTTPS 443，其他显式端口升级时保留并检查可选端口白名单；始终不发送明文请求。诊断字段表示上游原始地址的协议和有效端口（HTTP 默认 80，HTTPS 默认 443），不是完整 URL。
+多个问题同时存在时只报告第一个。默认端口按 URL 标准规范化；下载保留官方返回的 HTTP / HTTPS 协议，不增加协议切换重试。HTTP 默认端口为 80，HTTPS 默认端口为 443；HTTP 显式 443 仍是 HTTP/443，非默认端口（例如 HTTP/3690）也保持不变。默认不维护下载域名和端口白名单；填写可选变量时，域名及端口白名单分别生效。诊断字段表示实际使用的协议和有效端口，不是完整 URL。短时边缘缓存行为见第 10 节，`/probe` 始终实时执行。
 
 已有部署迁移：在 Cloudflare 的 Worker → Settings → Variables and Secrets 删除 `SUBSCRIPTION_ALLOWED_HOSTS` 和 `SUBSCRIPTION_ALLOWED_PORTS` 后部署保存（仅推送代码不会自动删除已有 Secret）。不填/空白即自动模式；保留旧值就继续严格限制。其他账号、密码、API、UA 和访问 Token 均保留。Docker 版不受影响。域名/端口检查分别可选，不支持 `*`。
 
@@ -200,7 +201,7 @@ Token 仅留在页面内存，不放入 URL、不使用浏览器持久存储；�
 
 ### 公网 IPv4 下载支持
 
-若官方 API 返回公网 IPv4 而非域名，自动模式现在允许通过 HTTPS 下载（可带非默认端口），不要求预知域名。仍拒绝私网、回环、链路本地、CGNAT、文档、基准测试、组播及保留范围；IPv6 字面量暂不支持。显式填写白名单时仍分别校验目标和端口。平台 TLS 验证不关闭：如果服务商证书不支持 IP 地址，仍会出现网络/TLS 错误，不使用 HTTP 降级或跳过验证。
+若官方 API 返回公网 IPv4 而非域名，自动模式允许按其原 HTTP / HTTPS 协议下载（可带非默认端口），不要求预知域名。仍拒绝私网、回环、链路本地、CGNAT、文档、基准测试、组播及保留范围；IPv6 字面量暂不支持。显式填写白名单时仍分别校验目标和端口。对于 HTTPS 地址，平台 TLS 验证不关闭：如果服务商证书不支持 IP 地址，仍会出现网络/TLS 错误，不使用 HTTP 降级或跳过验证。服务商直接返回 HTTP 时则保持 HTTP，存在第 5 节所述的明文风险。
 
 ## 9. 第三轮 CPU 优化与本地采样
 

@@ -22,7 +22,7 @@ function fakeFetch(calls = [], override = () => null) {
     const custom = override(url, options);
     if (custom) return custom;
     if (url.endsWith('/login')) return Response.json({ data: { auth_data: 'Bearer AUTH_SECRET' } }, { headers: { 'Set-Cookie': 'COOKIE_SECRET' } });
-    if (url.endsWith('/getSubscribe')) return Response.json({ data: { uuid: UUID, subscribe_url: 'http://subscription.provider.example/sub?token=SUB_SECRET' } });
+    if (url.endsWith('/getSubscribe')) return Response.json({ data: { uuid: UUID, subscribe_url: 'https://subscription.provider.example/sub?token=SUB_SECRET' } });
     if (url.endsWith('/fetch')) return Response.json({ data: apiNodes() });
     return new Response(serialize(base()));
   };
@@ -260,14 +260,14 @@ for (const [label, value, code] of invalidSubscriptionCases) {
   });
 }
 
-test('subscription URL diagnostics preserve allowed URLs and same-host HTTPS upgrade', () => {
-  const config = settings(env);
+test('subscription URL diagnostics preserve allowed protocols and explicit ports', () => {
+  const config = settings({ ...env, SUBSCRIPTION_ALLOWED_PORTS: '80,443' });
   for (const value of ['https://subscription.provider.example/sub?token=x',
     'https://subscription.provider.example:443/sub?token=x',
     'http://subscription.provider.example/sub?token=x',
     'http://subscription.provider.example:443/sub?token=x',
     'http://subscription.provider.example:80/sub?token=x']) {
-    assert.equal(subscriptionUrl(value, config), 'https://subscription.provider.example/sub?token=x');
+    assert.equal(subscriptionUrl(value, config), new URL(value).href);
   }
 });
 
@@ -377,8 +377,8 @@ for (const ports of ['0', '65536', '443,', '443,*', '443,abc', '4.43', '0443', '
 }
 
 for (const value of ['http://subscription.provider.example:8443/sub', 'https://subscription.provider.example:8443/sub']) {
-  test('allowlisted custom port always uses HTTPS: ' + value, () => {
-    assert.equal(subscriptionUrl(value, settings({ ...env, SUBSCRIPTION_ALLOWED_PORTS: '443,8443' })), 'https://subscription.provider.example:8443/sub');
+  test('allowlisted custom port preserves provider protocol: ' + value, () => {
+    assert.equal(subscriptionUrl(value, settings({ ...env, SUBSCRIPTION_ALLOWED_PORTS: '443,8443' })), value);
   });
 }
 test('untrusted hosts and credential-bearing URLs do not expose target metadata', async () => {
@@ -397,7 +397,7 @@ const automaticEnv = () => {
   delete value.SUBSCRIPTION_ALLOWED_PORTS;
   return value;
 };
-test('automatic download accepts rotating public host and HTTPS port with no account headers', async () => {
+test('automatic download accepts rotating public host and HTTP port with no account headers', async () => {
   for (const extra of [{}, { SUBSCRIPTION_ALLOWED_HOSTS: ' ', SUBSCRIPTION_ALLOWED_PORTS: '' }]) {
     const calls = [];
     const worker = createWorker(fakeFetch(calls, url => url.endsWith('/getSubscribe')
@@ -406,7 +406,7 @@ test('automatic download accepts rotating public host and HTTPS port with no acc
     assert.equal(response.status, 200);
     const data = await response.json();
     assert.equal(data.subscription_target.hostname, 'rotating.provider.example');
-    assert.equal(calls[3].url, 'https://rotating.provider.example:8443/sub?token=SUB_SECRET');
+    assert.equal(calls[3].url, 'http://rotating.provider.example:8443/sub?token=SUB_SECRET');
     assert.equal(calls[3].options.headers.Authorization, undefined);
     assert.equal(calls[3].options.headers.Cookie, undefined);
     assert.equal(calls[3].options.redirect, 'manual');
@@ -589,5 +589,81 @@ test('edge cache is enabled by default after auth, keeps probe live, isolates se
 for (const badTtl of ['-1', '3601', '1.5', 'abc', '01']) {
   test('invalid CACHE_TTL_SECONDS safely rejected: ' + badTtl, () => {
     assert.throws(() => settings({ ...env, CACHE_TTL_SECONDS: badTtl }), { message: 'invalid_cache_ttl' });
+  });
+}
+
+for (const source of [
+  'http://subscription.provider.example/sub?token=SUB_SECRET',
+  'http://subscription.provider.example:80/sub?token=SUB_SECRET',
+  'http://subscription.provider.example:443/sub?token=SUB_SECRET',
+  'http://subscription.provider.example:3690/sub?token=SUB_SECRET',
+  'http://93.184.216.34:3690/sub?token=SUB_SECRET',
+  'https://subscription.provider.example/sub?token=SUB_SECRET',
+  'https://subscription.provider.example:80/sub?token=SUB_SECRET',
+  'https://93.184.216.34:8443/sub?token=SUB_SECRET',
+]) {
+  test('provider scheme is preserved through full generation: ' + new URL(source).origin, async () => {
+    const calls = [];
+    const worker = createWorker(fakeFetch(calls, url => {
+      if (url.endsWith('/getSubscribe')) return Response.json({ data: { uuid: UUID, subscribe_url: source } });
+      // Model an endpoint that rejects a different protocol or port.
+      if (url.includes('SUB_SECRET') && url !== new URL(source).href) return new Response('', { status: 403 });
+      return null;
+    }), null);
+    const response = await worker.fetch(req(), automaticEnv());
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(parse(await response.text()).proxies.length, 2);
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3].url, new URL(source).href);
+    for (const call of calls.slice(0, 3)) assert.equal(new URL(call.url).protocol, 'https:');
+    const download = calls[3].options;
+    assert.equal(download.headers.Authorization, undefined);
+    assert.equal(download.headers.Cookie, undefined);
+    assert.equal(download.body, undefined);
+    assert.equal(download.redirect, 'manual');
+    assert.equal(download.credentials, 'omit');
+  });
+}
+
+test('provider scheme determines the default port checked by the allowlist', () => {
+  const http = 'http://subscription.provider.example/sub?token=x';
+  const https = 'https://subscription.provider.example/sub?token=x';
+  const config80 = settings({ ...env, SUBSCRIPTION_ALLOWED_PORTS: '80' });
+  const config443 = settings(env);
+  assert.equal(subscriptionUrl(http, config80), http);
+  assert.throws(() => subscriptionUrl(http, config443), { message: 'invalid_subscription_url_port_not_supported' });
+  assert.equal(subscriptionUrl(https, config443), https);
+  assert.throws(() => subscriptionUrl(https, config80), { message: 'invalid_subscription_url_port_not_supported' });
+});
+
+for (const host of ['127.0.0.1', '2130706433', '0x7f000001', '10.0.0.1', '169.254.169.254', '[::1]', 'host.internal']) {
+  test('HTTP subscription still rejects a non-public target: ' + host, async () => {
+    const calls = [];
+    const worker = createWorker(fakeFetch(calls, url => url.endsWith('/getSubscribe')
+      ? Response.json({ data: { uuid: UUID, subscribe_url: 'http://' + host + ':3690/sub?token=SUB_SECRET' } }) : null));
+    const response = await worker.fetch(req(), automaticEnv());
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: 'invalid_subscription_url_host_not_public' });
+    assert.equal(calls.length, 3);
+  });
+}
+
+for (const status of [301, 302, 307, 308]) {
+  test('HTTP subscription refuses redirect without forwarding credentials: ' + status, async () => {
+    const calls = [];
+    const source = 'http://subscription.provider.example:3690/sub?token=SUB_SECRET';
+    const worker = createWorker(fakeFetch(calls, url => {
+      if (url.endsWith('/getSubscribe')) return Response.json({ data: { uuid: UUID, subscribe_url: source } });
+      if (url.includes('SUB_SECRET')) return new Response('', { status, headers: { Location: 'https://127.0.0.1/private' } });
+      return null;
+    }));
+    const response = await worker.fetch(req(), automaticEnv());
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: `upstream_http_${status}_stage_subscription_download` });
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3].url, source);
+    assert.equal(calls[3].options.headers.Authorization, undefined);
+    assert.equal(calls[3].options.headers.Cookie, undefined);
+    assert.equal(calls[3].options.redirect, 'manual');
   });
 }

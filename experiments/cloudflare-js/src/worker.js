@@ -110,7 +110,8 @@ function buildEdgeCacheRequest(env, config) {
   if (!cachedEdgeKeyEntry || cachedEdgeKeyEntry.config !== config
     || cachedEdgeKeyEntry.email !== email || cachedEdgeKeyEntry.password !== password) {
     const fingerprint = createHash('sha256')
-      .update(ENGINE)
+      // Invalidate entries generated before provider HTTP URLs were preserved.
+      .update(ENGINE).update('\0provider-scheme-v1')
       .update('\0').update(config.token)
       .update('\0').update(config.api)
       .update('\0').update(email)
@@ -152,9 +153,11 @@ export function subscriptionUrl(value, config, onTarget = () => {}, onRejectedHo
   // Only expose validated download target fields, never arbitrary upstream strings.
   onTarget({ scheme: url.protocol.slice(0, -1), hostname: url.hostname.toLowerCase(),
     port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)) });
-  // Same-host upgrade, exactly as Docker: no plaintext request or redirects.
-  url.protocol = 'https:';
-  if (config.ports.length && !config.ports.includes(Number(url.port || 443))) fail('invalid_subscription_url_port_not_supported');
+  // Preserve the provider's protocol and explicit port: an HTTP endpoint need
+  // not offer the same service over TLS. Account API calls remain HTTPS-only;
+  // downloads never receive account authorization/cookies or follow redirects.
+  const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
+  if (config.ports.length && !config.ports.includes(port)) fail('invalid_subscription_url_port_not_supported');
   return url.href;
 }
 

@@ -17,6 +17,7 @@ realistic.official.rules = [...Array.from({ length: 3500 }, (_, i) => `DOMAIN-SU
 realistic.expected.rules = realistic.official.rules;
 const workloads = [...fixtures, large, realistic];
 let fixture = fixtures[0], calls = 0, invalidSubscription = false;
+let downloadSource = 'https://93.184.216.34:8443/sub?token=synthetic';
 const token = 'synthetic-token-at-least-32-characters';
 const mf = new Miniflare(convertV4MiniflareOptions({
   modules: true,
@@ -28,14 +29,17 @@ const mf = new Miniflare(convertV4MiniflareOptions({
   outboundService: async request => {
     calls++;
     const url = new URL(request.url);
-    if (url.pathname.endsWith('/login')) return Response.json({ data: { auth_data: 'Bearer SYNTHETIC_AUTH' } });
-    if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixture.uuid, subscribe_url: invalidSubscription ? 'https://127.0.0.1/PRIVATE_PATH?token=SUB_SECRET' : 'https://93.184.216.34:8443/sub?token=synthetic' } });
-    if (url.pathname.endsWith('/fetch')) return Response.json({ data: fixture.nodes });
-    assert.equal(url.hostname, '93.184.216.34');
-    assert.equal(url.protocol, 'https:');
-    assert.equal(url.port, '8443');
+    if (url.hostname === 'api.provider.example') {
+      assert.equal(url.protocol, 'https:');
+      if (url.pathname.endsWith('/login')) return Response.json({ data: { auth_data: 'Bearer SYNTHETIC_AUTH' } });
+      if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixture.uuid, subscribe_url: invalidSubscription ? 'https://127.0.0.1/PRIVATE_PATH?token=SUB_SECRET' : downloadSource } });
+      if (url.pathname.endsWith('/fetch')) return Response.json({ data: fixture.nodes });
+    }
+    assert.equal(url.href, new URL(downloadSource).href);
     assert.equal(request.headers.get('Authorization'), null);
     assert.equal(request.headers.get('Cookie'), null);
+    assert.equal(request.method, 'GET');
+    assert.equal(request.body, null);
     return new Response(stringify(fixture.official));
   },
 }));
@@ -52,6 +56,27 @@ try {
     console.log('workerd parity OK:', entry.name);
   }
   assert.equal(calls, workloads.length * 4);
+  for (const source of [
+    'http://93.184.216.34:3690/sub?token=synthetic',
+    'http://subscription.provider.example/sub?token=synthetic',
+    'http://subscription.provider.example:443/sub?token=synthetic',
+  ]) {
+    downloadSource = source;
+    const before = calls;
+    const response = await mf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(parse(await response.text()), fixture.expected);
+    assert.equal(calls - before, 4);
+    const probe = await mf.dispatchFetch('https://worker.example/probe?mode=download', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token },
+    });
+    assert.equal(probe.status, 200);
+    const target = new URL(source);
+    assert.deepEqual((await probe.json()).subscription_target, {
+      scheme: 'http', hostname: target.hostname, port: Number(target.port || 80),
+    });
+  }
+  console.log('workerd preserves provider HTTP scheme/ports with HTTPS-only account API');
   const response = await mf.dispatchFetch('https://worker.example/probe', { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).report.added, fixture.report.added);
