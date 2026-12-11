@@ -79,3 +79,54 @@ def test_invalid_customizations_fail(nodes, rules):
 def test_strict_yaml(raw):
     with pytest.raises(ConfigError):
         load_yaml(raw)
+
+
+def test_service_groups_default_to_global_direct_and_keep_other_choices():
+    base = base_config()
+    base["proxy-groups"].extend(
+        [
+            {"name": "🎯 全球直连", "type": "select", "proxies": ["normal", "DIRECT"]},
+            *[
+                {"name": name, "type": "select", "proxies": ["🚀 节点选择", "DIRECT", "🎯 全球直连"]}
+                for name in ["🐟 漏网之鱼", "Ⓜ️ 微软服务", "🍎 苹果服务"]
+            ],
+        ]
+    )
+    before = copy.deepcopy(base)
+    result = compose(base, {}, {})
+    assert base == before
+    for group in result["proxy-groups"][2:]:
+        assert group["proxies"] == ["🎯 全球直连", "🚀 节点选择", "DIRECT"]
+    assert result["proxy-groups"][1]["proxies"] == ["DIRECT", "normal"]
+    assert result["proxy-groups"][0] == base["proxy-groups"][0]
+    assert result["rules"] == base["rules"]
+    assert compose(result, {}, {}) == result
+
+
+def test_service_defaults_missing_direct_group_use_builtin_direct():
+    base = base_config()
+    base["proxy-groups"].append({"name": "微软服务", "type": "select", "proxies": ["normal"]})
+    group = compose(base, {}, {})["proxy-groups"][-1]
+    assert group["proxies"] == ["DIRECT", "normal"]
+
+
+def test_service_defaults_do_not_match_unrelated_names_or_nonselect():
+    base = base_config()
+    base["proxy-groups"].extend(
+        [
+            {"name": "我的苹果服务", "type": "select", "proxies": ["normal"]},
+            {"name": "苹果服务", "type": "url-test", "proxies": ["normal"]},
+        ]
+    )
+    assert compose(base, {}, {}) == base
+
+
+def test_default_does_not_create_group_reference_cycle():
+    base = base_config()
+    base["proxy-groups"].extend(
+        [
+            {"name": "全球直连", "type": "select", "proxies": ["苹果服务", "DIRECT"]},
+            {"name": "苹果服务", "type": "select", "proxies": ["normal"]},
+        ]
+    )
+    assert compose(base, {}, {})["proxy-groups"][-1]["proxies"][0] == "DIRECT"

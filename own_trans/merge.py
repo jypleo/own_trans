@@ -2,6 +2,7 @@
 
 import copy
 import ipaddress
+import re
 
 from .errors import ConfigError
 from .share_links import parse_share_link
@@ -158,6 +159,42 @@ def validate_config(config):
     return policies
 
 
+def apply_direct_defaults(groups):
+    """Select defaults by member order, tolerating decorative emoji prefixes."""
+
+    def label(group):
+        return re.sub(r"^[^A-Za-z0-9\u4e00-\u9fff]+", "", group["name"]).strip()
+
+    targets = [
+        g for g in groups if g["type"] == "select" and label(g) in {"漏网之鱼", "微软服务", "苹果服务"}
+    ]
+    if not targets:
+        return
+    direct = next((g for g in groups if g["type"] == "select" and label(g) == "全球直连"), None)
+    by_name = {g["name"]: g for g in groups}
+    target_names = {g["name"] for g in targets}
+
+    def reaches_target(name, seen):
+        if name in target_names:
+            return True
+        if name in seen or name not in by_name:
+            return False
+        seen.add(name)
+        return any(reaches_target(member, seen) for member in by_name[name].get("proxies", []))
+
+    # Never introduce a cycle if an unusual upstream direct group points back.
+    if direct and reaches_target(direct["name"], set()):
+        direct = None
+
+    def prefer(group, member):
+        group["proxies"] = [member] + [x for x in group.get("proxies", []) if x != member]
+
+    if direct:
+        prefer(direct, "DIRECT")
+    for group in targets:
+        prefer(group, direct["name"] if direct else "DIRECT")
+
+
 def compose(base, nodes_file, rules_file):
     if set(nodes_file) - {"links", "target-groups", "proxy-groups"}:
         raise ConfigError("unknown_extra_nodes_key")
@@ -210,6 +247,7 @@ def compose(base, nodes_file, rules_file):
             for node in extra:
                 if node["name"] not in members:
                     members.append(node["name"])
+    apply_direct_defaults(groups)
     policies = validate_config(result)
     extra_rules = string_list(rules_file.get("rules", []))
     seen, prefix = set(), []
