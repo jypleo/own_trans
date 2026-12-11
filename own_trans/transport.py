@@ -26,6 +26,7 @@ class PublicTransport(httpx.BaseTransport):
         except (OSError, ValueError):
             raise ConfigError("upstream_dns_failed") from None
         # No second hostname resolution at connect time (DNS rebinding protection).
+        last_error = None
         for address in addresses:
             extensions = dict(request.extensions)
             extensions["sni_hostname"] = host
@@ -38,8 +39,10 @@ class PublicTransport(httpx.BaseTransport):
             )
             try:
                 return self.inner.handle_request(pinned)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                continue
+            except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+                last_error = error
+        if last_error is not None:
+            raise last_error
         raise ConfigError("upstream_connect_failed")
 
     def close(self):

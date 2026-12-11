@@ -132,3 +132,60 @@ def test_public_transport_pins_ip_and_sni():
     assert calls[0].url.host == "1.1.1.1"
     assert calls[0].headers["host"] == "example.com"
     assert calls[0].extensions["sni_hostname"] == "example.com"
+
+
+@pytest.mark.parametrize(
+    "failure,code",
+    [
+        (httpx.ReadTimeout, "upstream_read_timeout_stage_login"),
+        (httpx.WriteTimeout, "upstream_write_timeout_stage_login"),
+        (httpx.RemoteProtocolError, "upstream_protocol_error_stage_login"),
+    ],
+)
+def test_network_errors_include_safe_stage(settings, failure, code):
+    def fail(req):
+        raise failure("PASSWORD_SECRET secret URL", request=req)
+
+    provider = Provider(settings, httpx.MockTransport(fail))
+    with pytest.raises(ConfigError) as error:
+        provider.fetch()
+    assert str(error.value) == code
+
+
+def test_download_error_stage_no_subscription_token(settings):
+    handle = provider_handler([])
+
+    def fail_download(req):
+        if req.url.host == "subscription.test":
+            raise httpx.ReadTimeout("SUB_SECRET", request=req)
+        return handle(req)
+
+    provider = Provider(settings, httpx.MockTransport(fail_download))
+    with pytest.raises(ConfigError, match="^upstream_read_timeout_stage_subscription_download$"):
+        provider.fetch()
+
+
+def test_tls_cause_classified_without_message(settings):
+    import ssl
+
+    def fail(req):
+        try:
+            raise ssl.SSLCertVerificationError("PASSWORD_SECRET")
+        except ssl.SSLCertVerificationError as cause:
+            raise httpx.ConnectError("SUB_SECRET", request=req) from cause
+
+    provider = Provider(settings, httpx.MockTransport(fail))
+    with pytest.raises(ConfigError, match="^upstream_tls_certificate_error_stage_login$"):
+        provider.fetch()
+
+
+def test_pinned_transport_preserves_connection_failure_type(settings):
+    def fail(req):
+        raise httpx.ConnectTimeout("SECRET", request=req)
+
+    transport = PublicTransport(
+        httpx.MockTransport(fail), lambda *args, **kwargs: [(None, None, None, None, ("1.1.1.1", 443))]
+    )
+    provider = Provider(settings, transport)
+    with pytest.raises(ConfigError, match="^upstream_connect_timeout_stage_login$"):
+        provider.fetch()

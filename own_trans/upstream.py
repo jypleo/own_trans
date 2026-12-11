@@ -1,6 +1,7 @@
 """Provider adapter. Password/auth stay in memory; subscription uses a separate client."""
 
 import json
+import ssl
 import time
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
@@ -10,6 +11,34 @@ from .errors import ConfigError
 from .provider_nodes import ConversionError, build_complete
 from .transport import PublicTransport
 from .yaml_io import MAX_BYTES, load_yaml
+
+STAGES = {"login", "subscription_info", "node_list", "subscription_download"}
+
+
+def network_error_code(error):
+    # Inspect exception types only; messages can contain credentials or URLs.
+    seen = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLCertVerificationError):
+            return "upstream_tls_certificate_error"
+        if isinstance(current, ssl.SSLError):
+            return "upstream_tls_error"
+        current = current.__cause__ or current.__context__
+    for kind, code in (
+        (httpx.ConnectTimeout, "upstream_connect_timeout"),
+        (httpx.ReadTimeout, "upstream_read_timeout"),
+        (httpx.WriteTimeout, "upstream_write_timeout"),
+        (httpx.PoolTimeout, "upstream_pool_timeout"),
+        (httpx.ConnectError, "upstream_connect_failed"),
+        (httpx.ReadError, "upstream_read_failed"),
+        (httpx.WriteError, "upstream_write_failed"),
+        (httpx.ProtocolError, "upstream_protocol_error"),
+    ):
+        if isinstance(error, kind):
+            return code
+    return "upstream_network_or_tls_error"
 
 
 def safe_subscription_url(value, settings):
@@ -63,7 +92,7 @@ class Provider:
             trust_env=False,
         )
 
-    def read(self, client, method, url, *, auth=None, body=None, subscription=False):
+    def read(self, client, method, url, *, auth=None, body=None, subscription=False, stage=None):
         headers = {
             "User-Agent": "Clash.Meta" if subscription else self.settings.user_agent,
             "Accept": "application/yaml, text/plain" if subscription else "application/json",
@@ -95,8 +124,13 @@ class Provider:
                     if len(raw) > limit:
                         raise ConfigError("upstream_response_too_large")
                 return bytes(raw)
-        except (httpx.HTTPError, ValueError, UnicodeError):
-            raise ConfigError("upstream_network_or_tls_error") from None
+        except (httpx.HTTPError, ValueError, UnicodeError) as error:
+            code = network_error_code(error)
+            suffix = f"_stage_{stage}" if stage in STAGES else ""
+            raise ConfigError(code + suffix) from None
+        except ConfigError as error:
+            suffix = f"_stage_{stage}" if stage in STAGES else ""
+            raise ConfigError(str(error) + suffix) from None
 
     def json(self, client, method, url, **kwargs):
         try:
@@ -115,18 +149,23 @@ class Provider:
                 "POST",
                 s.api_base + "/api/v1/passport/auth/login",
                 body={"email": s.email, "password": s.password},
+                stage="login",
             )
             if not isinstance(login, dict) or not isinstance(login.get("auth_data"), str):
                 raise ConfigError("login_missing_authorization")
             auth = login["auth_data"]
-            sub = self.json(api, "GET", s.api_base + "/api/v1/user/getSubscribe", auth=auth)
-            nodes = self.json(api, "GET", s.api_base + "/api/v1/user/server/fetch", auth=auth)
+            sub = self.json(
+                api, "GET", s.api_base + "/api/v1/user/getSubscribe", auth=auth, stage="subscription_info"
+            )
+            nodes = self.json(
+                api, "GET", s.api_base + "/api/v1/user/server/fetch", auth=auth, stage="node_list"
+            )
         if not isinstance(sub, dict) or not isinstance(nodes, list) or not nodes:
             raise ConfigError("upstream_account_or_nodes_invalid")
         url = safe_subscription_url(sub.get("subscribe_url"), s)
         # Separate cookie jar and no authorization, even for a same-host subscription.
         with self.client() as download:
-            raw = self.read(download, "GET", url, subscription=True)
+            raw = self.read(download, "GET", url, subscription=True, stage="subscription_download")
         official = load_yaml(raw)
         try:
             full, _ = build_complete(
