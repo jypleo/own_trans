@@ -442,3 +442,28 @@ test('automatic mode still rejects credentials, fragments, schemes and redirects
   assert.deepEqual(await response.json(), { error: 'upstream_http_302_stage_subscription_download' });
   assert.equal(calls.length, 4);
 });
+
+for (const [hostname, reason, normalized] of [
+  ['127.0.0.1', 'ip_literal', '127.0.0.1'],
+  ['8.8.8.8', 'ip_literal', '8.8.8.8'],
+  ['2130706433', 'ip_literal', '127.0.0.1'],
+  ['[::1]', 'ip_literal', '[::1]'],
+  ['download_host.example', 'hostname_syntax', 'download_host.example'],
+  ['host.local', 'local_or_reserved_suffix', 'host.local'],
+  ['service.onion', 'local_or_reserved_suffix', 'service.onion'],
+]) {
+  test('rejected host probe reports normalized host and reason only: ' + hostname, async () => {
+    const calls = [];
+    const worker = createWorker(fakeFetch(calls, url => url.endsWith('/getSubscribe') ? Response.json({ data: {
+      uuid: UUID, subscribe_url: 'https://' + hostname + ':8443/PRIVATE_PATH?token=SUB_SECRET',
+    } }) : null));
+    const response = await worker.fetch(req('/probe', env.SUBSCRIPTION_TOKEN, 'POST'), automaticEnv());
+    const data = await response.json();
+    assert.equal(response.status, 503);
+    assert.deepEqual(data.diagnostics.rejected_subscription_host, { reason, hostname: normalized });
+    for (const secret of ['PRIVATE_PATH', 'SUB_SECRET', UUID]) assert.ok(!JSON.stringify(data).includes(secret));
+    assert.equal(calls.length, 3);
+    const ordinary = await worker.fetch(req(), automaticEnv());
+    assert.deepEqual(await ordinary.json(), { error: 'invalid_subscription_url_host_not_public' });
+  });
+}

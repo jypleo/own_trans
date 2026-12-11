@@ -113,3 +113,18 @@ test('target diagnostics retain only scheme hostname port and reject injected UR
     assert.ok(!h.copied[0].includes('SECRET'));
   }
 });
+
+test('rejected host metadata is safely copied without raw URL or unknown fields', async () => {
+  for (const hostname of ['download_host.example', '[::1]', 'host.example/PRIVATE?token=SECRET']) {
+    const h = harness(() => Response.json({ error: 'invalid_subscription_url_host_not_public', diagnostics: {
+      rejected_subscription_host: { reason: 'hostname_syntax', hostname, url: 'SECRET', token: 'SECRET' },
+    } }, { status: 503 }));
+    h.els.token.value = 'TOKEN_SECRET';
+    await h.els.run.click();
+    await h.els.copy.click();
+    const rejected = h.report().results[0].diagnostics.rejected_subscription_host;
+    assert.equal(rejected.reason, 'hostname_syntax');
+    assert.equal(rejected.hostname, hostname.includes('/') ? undefined : hostname);
+    assert.ok(!h.copied[0].includes('SECRET'));
+  }
+});

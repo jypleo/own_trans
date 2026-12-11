@@ -90,6 +90,7 @@ try {
   assert.equal(failedProbe.status, 503);
   const partial = await failedProbe.json();
   assert.equal(partial.diagnostics.active_stage, 'subscription_url_validation');
+  assert.deepEqual(partial.diagnostics.rejected_subscription_host, { reason: 'ip_literal', hostname: '127.0.0.1' });
   assert.ok(!JSON.stringify(partial).includes('SUB_SECRET'));
   console.log('workerd redacted URL diagnosis OK');
   console.log('workerd live-route smoke passed; zero external upstream requests');

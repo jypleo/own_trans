@@ -192,3 +192,7 @@ Token 仅留在页面内存，不放入 URL、不使用浏览器持久存储；�
 诊断新增 `yaml_parse_path`：`trailing-rules` 表示命中快速路径，`strict` 表示回退。此字段不含任何配置内容；不要为了命中快路径修改供应商规则含义。
 
 离线 `npm run bench` 额外保留上一版事件解析器作为 `previous_event_v2`，同一份输入和相同输出进行比较。一次本地热运行、3,501 条规则、192,296 字节的合成样本：解析墙钟中位数 1.96 → 1.24 ms，完整流水线 Node CPU 中位数 3.40 → 2.65 ms。仅代表本机合成热基准，不是线上 CPU，不承诺免费限额内运行。真实订阅若不符合快速路径会回退，需要部署后通过 `yaml_parse_path` 确认；本轮没有持有或使用真实订阅配置。
+
+### 主机名格式被拒绝时的诊断
+
+`invalid_subscription_url_host_not_public` 表示地址未通过本地格式策略，不等于已确认解析到私网。策略也拒绝公网 IP 字面量及非标准域名格式。授权 `/probe` 新增 `rejected_subscription_host`：固定 `reason` 为 `ip_literal`、`local_or_reserved_suffix` 或 `hostname_syntax`；仅在主机名符合受限字符集且不超过 253 字符时显示规范化 `hostname`。例如整数 IP 会显示 URL 标准化后的点分 IP。路径、query、账号密码、fragment 不显示，凭据/fragment 校验早于此诊断；普通订阅错误仍只返回固定错误码。此改动不放宽地址策略，需根据报告决定下一步，而非自动认定为内网或自动放行。

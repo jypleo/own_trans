@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { timingSafeEqual, createHash } from 'node:crypto';
 import { diagnosticAsset } from './diagnostics-page.js';
 import { SafeError, fail, object, text, publicHostname, parseYaml, buildComplete, serialize } from './core.js';
@@ -47,7 +48,7 @@ export function authorized(request, config, queryAllowed) {
   return timingSafeEqual(hash(candidate), hash(config.token));
 }
 
-export function subscriptionUrl(value, config, onTarget = () => {}) {
+export function subscriptionUrl(value, config, onTarget = () => {}, onRejectedHost = () => {}) {
   // Fixed reason codes only: never include the upstream value, host, port or token.
   if (value === undefined || value === null || value === '') fail('invalid_subscription_url_missing');
   if (typeof value !== 'string') fail('invalid_subscription_url_invalid_type');
@@ -59,7 +60,14 @@ export function subscriptionUrl(value, config, onTarget = () => {}) {
   if (!['http:', 'https:'].includes(url.protocol)) fail('invalid_subscription_url_scheme_not_supported');
   if (url.username || url.password) fail('invalid_subscription_url_credentials_not_allowed');
   if (url.hash) fail('invalid_subscription_url_fragment_not_allowed');
-  if (!publicHostname(url.hostname) || /(?:^|\.)(?:home\.arpa|onion)$/i.test(url.hostname)) fail('invalid_subscription_url_host_not_public');
+  if (!publicHostname(url.hostname) || /(?:^|\.)(?:home\.arpa|onion)$/i.test(url.hostname)) {
+    const hostname = url.hostname.toLowerCase();
+    const ip = isIP(hostname.replace(/^\[|\]$/g, ''));
+    const reserved = /(?:^|\.)(?:localhost|local|internal|invalid|test|home\.arpa|onion)\.?$/i.test(hostname);
+    onRejectedHost({ reason: ip ? 'ip_literal' : reserved ? 'local_or_reserved_suffix' : 'hostname_syntax',
+      ...(/^[a-z0-9_.:\[\]-]{1,253}$/.test(hostname) ? { hostname } : {}) });
+    fail('invalid_subscription_url_host_not_public');
+  }
   if (config.hosts.length && !config.hosts.includes(url.hostname.toLowerCase())) fail('subscription_host_not_allowlisted');
   // Only expose validated public-hostname target fields, never arbitrary upstream strings.
   onTarget({ scheme: url.protocol.slice(0, -1), hostname: url.hostname.toLowerCase(),
@@ -95,11 +103,12 @@ async function boundedBody(response, limit) {
 export async function generate(env, config, fetcher = fetch, mode = 'full') {
   text(env.PROVIDER_EMAIL); text(env.PROVIDER_PASSWORD);
   const stages = {}, timings = {}, upstreamBytes = {}, completed = [];
-  let activeStage = 'login', inputBytes = 0, outputBytes = 0, report, subscriptionTarget, parsePath;
+  let activeStage = 'login', inputBytes = 0, outputBytes = 0, report, subscriptionTarget, parsePath, rejectedHost;
   const snapshot = () => ({ engine: 'event-yaml-v3-rules', mode, active_stage: activeStage,
     completed_stages: [...completed], stages: { ...stages }, timings: { ...timings },
     upstream_bytes: { ...upstreamBytes }, input_bytes: inputBytes, output_bytes: outputBytes,
     ...(report ? { report } : {}),
+    ...(rejectedHost ? { rejected_subscription_host: { ...rejectedHost } } : {}),
     ...(parsePath ? { yaml_parse_path: parsePath } : {}),
     ...(subscriptionTarget ? { subscription_target: { ...subscriptionTarget } } : {}),
     timing_note: 'wall-clock durations, NOT Cloudflare billed CPU time; compute timings may be zero in Workers' });
@@ -153,7 +162,8 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
     const nodes = await read('node_list', config.api + '/api/v1/user/server/fetch', { auth: login.auth_data });
     if (!object(info)) fail('invalid_subscription_info');
     activeStage = 'subscription_url_validation';
-    const downloadUrl = subscriptionUrl(info.subscribe_url, config, target => { subscriptionTarget = target; });
+    const downloadUrl = subscriptionUrl(info.subscribe_url, config, target => { subscriptionTarget = target; },
+      rejected => { rejectedHost = rejected; });
     completed.push('subscription_url_validation');
     const raw = await read('subscription_download', downloadUrl, { subscription: true });
     inputBytes = Buffer.byteLength(raw);

@@ -69,6 +69,13 @@ export const CLIENT_JS = String.raw`(function diagnosticClient() {
         if (n(value.timings?.[key]) !== undefined) out.timings[key] = Math.round(value.timings[key] * 100) / 100;
       }
     }
+    const rejected = value.rejected_subscription_host;
+    if (rejected && ['ip_literal', 'local_or_reserved_suffix', 'hostname_syntax'].includes(rejected.reason)) {
+      out.rejected_subscription_host = { reason: rejected.reason };
+      if (typeof rejected.hostname === 'string' && /^[a-z0-9_.:\[\]-]{1,253}$/.test(rejected.hostname)) {
+        out.rejected_subscription_host.hostname = rejected.hostname;
+      }
+    }
     const target = value.subscription_target;
     if (target && ['http', 'https'].includes(target.scheme)
       && typeof target.hostname === 'string' && target.hostname.length <= 253
