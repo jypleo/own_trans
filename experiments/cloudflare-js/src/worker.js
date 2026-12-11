@@ -1,4 +1,5 @@
 import { timingSafeEqual, createHash } from 'node:crypto';
+import { diagnosticAsset } from './diagnostics-page.js';
 import { SafeError, fail, object, text, publicHostname, parseYaml, buildComplete, serialize } from './core.js';
 
 const SECURITY = {
@@ -43,10 +44,18 @@ export function authorized(request, config, queryAllowed) {
 }
 
 export function subscriptionUrl(value, config) {
-  if (typeof value !== 'string' || !value || /[\x00-\x20\x7f\\]/.test(value)) fail('invalid_subscription_url');
+  // Fixed reason codes only: never include the upstream value, host, port or token.
+  if (value === undefined || value === null || value === '') fail('invalid_subscription_url_missing');
+  if (typeof value !== 'string') fail('invalid_subscription_url_invalid_type');
+  if (/[\x00-\x1f\x7f]/.test(value)) fail('invalid_subscription_url_control_character');
+  if (value.includes(' ')) fail('invalid_subscription_url_whitespace');
+  if (value.includes('\\')) fail('invalid_subscription_url_backslash');
   let url;
-  try { url = new URL(value, config.api + '/'); } catch { fail('invalid_subscription_url'); }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash || url.port) fail('invalid_subscription_url');
+  try { url = new URL(value, config.api + '/'); } catch { fail('invalid_subscription_url_parse_failed'); }
+  if (!['http:', 'https:'].includes(url.protocol)) fail('invalid_subscription_url_scheme_not_supported');
+  if (url.username || url.password) fail('invalid_subscription_url_credentials_not_allowed');
+  if (url.hash) fail('invalid_subscription_url_fragment_not_allowed');
+  if (url.port) fail('invalid_subscription_url_port_not_supported');
   if (!config.hosts.includes(url.hostname.toLowerCase())) fail('subscription_host_not_allowlisted');
   // Same-host upgrade, exactly as Docker: no plaintext request or redirects.
   url.protocol = 'https:';
@@ -75,10 +84,17 @@ async function boundedBody(response, limit) {
   catch { fail('upstream_invalid_encoding'); }
 }
 
-export async function generate(env, config, fetcher = fetch) {
+export async function generate(env, config, fetcher = fetch, mode = 'full') {
   text(env.PROVIDER_EMAIL); text(env.PROVIDER_PASSWORD);
-  const stages = {}, timings = {};
+  const stages = {}, timings = {}, upstreamBytes = {}, completed = [];
+  let activeStage = 'login', inputBytes = 0, outputBytes = 0, report;
+  const snapshot = () => ({ engine: 'event-yaml-v2', mode, active_stage: activeStage,
+    completed_stages: [...completed], stages: { ...stages }, timings: { ...timings },
+    upstream_bytes: { ...upstreamBytes }, input_bytes: inputBytes, output_bytes: outputBytes,
+    ...(report ? { report } : {}),
+    timing_note: 'wall-clock durations, NOT Cloudflare billed CPU time; compute timings may be zero in Workers' });
   async function read(stage, url, { auth, body, subscription = false } = {}) {
+    activeStage = stage;
     const start = performance.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), config.timeout * 1000);
@@ -95,62 +111,96 @@ export async function generate(env, config, fetcher = fetch) {
       const response = await fetcher(url, { method: body ? 'POST' : 'GET', headers,
         body: body ? JSON.stringify(body) : undefined,
         redirect: 'manual', credentials: 'omit', signal: controller.signal });
+      timings[stage + '_headers_wall_ms'] = performance.now() - start;
       stages[stage] = response.status;
       if (response.status < 200 || response.status >= 300) {
         await response.body?.cancel();
         fail(`upstream_http_${response.status}`);
       }
+      const bodyStart = performance.now();
       const raw = await boundedBody(response, subscription ? 512 * 1024 : 2 * 1024 * 1024);
-      if (subscription) return raw;
+      timings[stage + '_body_wall_ms'] = performance.now() - bodyStart;
+      upstreamBytes[stage] = Buffer.byteLength(raw);
+      if (subscription) { completed.push(stage); return raw; }
+      const jsonStart = performance.now();
       let value;
       try { value = JSON.parse(raw); } catch { fail('upstream_invalid_json'); }
       if (!object(value) || value.success === false || value.status === false) fail('upstream_rejected_request');
+      timings[stage + '_json_wall_ms'] = performance.now() - jsonStart;
+      completed.push(stage);
       return value.data;
     } catch (error) {
       if (error instanceof SafeError) fail(`${error.message}_stage_${stage}`);
       fail(`${controller.signal.aborted ? 'upstream_timeout' : 'upstream_network_or_tls_error'}_stage_${stage}`);
     } finally { clearTimeout(timer); timings[stage + '_wall_ms'] = performance.now() - start; }
   }
-  const login = await read('login', config.api + '/api/v1/passport/auth/login', {
-    body: { email: env.PROVIDER_EMAIL, password: env.PROVIDER_PASSWORD },
-  });
-  if (!object(login) || typeof login.auth_data !== 'string') fail('login_missing_authorization');
-  const info = await read('subscription_info', config.api + '/api/v1/user/getSubscribe', { auth: login.auth_data });
-  const nodes = await read('node_list', config.api + '/api/v1/user/server/fetch', { auth: login.auth_data });
-  if (!object(info)) fail('invalid_subscription_info');
-  const raw = await read('subscription_download', subscriptionUrl(info.subscribe_url, config), { subscription: true });
-  let start = performance.now();
-  const official = parseYaml(raw);
-  timings.yaml_parse_wall_ms = performance.now() - start;
-  start = performance.now();
-  const { config: full, report } = buildComplete(info.uuid, nodes, official);
-  timings.node_merge_wall_ms = performance.now() - start;
-  start = performance.now();
-  const yaml = serialize(full);
-  timings.yaml_serialize_wall_ms = performance.now() - start;
-  return { yaml, diagnostics: { engine: 'event-yaml-v2', report, stages, timings, input_bytes: Buffer.byteLength(raw),
-    output_bytes: Buffer.byteLength(yaml), timing_note: 'wall-clock durations, NOT Cloudflare billed CPU time' } };
+  try {
+    const login = await read('login', config.api + '/api/v1/passport/auth/login', {
+      body: { email: env.PROVIDER_EMAIL, password: env.PROVIDER_PASSWORD },
+    });
+    if (!object(login) || typeof login.auth_data !== 'string') fail('login_missing_authorization');
+    const info = await read('subscription_info', config.api + '/api/v1/user/getSubscribe', { auth: login.auth_data });
+    const nodes = await read('node_list', config.api + '/api/v1/user/server/fetch', { auth: login.auth_data });
+    if (!object(info)) fail('invalid_subscription_info');
+    activeStage = 'subscription_url_validation';
+    const downloadUrl = subscriptionUrl(info.subscribe_url, config);
+    completed.push('subscription_url_validation');
+    const raw = await read('subscription_download', downloadUrl, { subscription: true });
+    inputBytes = Buffer.byteLength(raw);
+    if (mode === 'download') return { diagnostics: snapshot() };
+    activeStage = 'yaml_parse';
+    let start = performance.now();
+    const official = parseYaml(raw);
+    timings.yaml_parse_wall_ms = performance.now() - start;
+    completed.push('yaml_parse');
+    if (mode === 'parse') return { diagnostics: snapshot() };
+    activeStage = 'node_merge';
+    start = performance.now();
+    const built = buildComplete(info.uuid, nodes, official);
+    const full = built.config; report = built.report;
+    timings.node_merge_wall_ms = performance.now() - start;
+    completed.push('node_merge');
+    if (mode === 'merge') return { diagnostics: snapshot() };
+    activeStage = 'yaml_serialize';
+    start = performance.now();
+    const yaml = serialize(full);
+    timings.yaml_serialize_wall_ms = performance.now() - start;
+    outputBytes = Buffer.byteLength(yaml);
+    completed.push('yaml_serialize');
+    return { yaml, diagnostics: snapshot() };
+  } catch (error) {
+    // Only explicitly safe failures receive bounded, metadata-only diagnostics.
+    if (error instanceof SafeError) error.diagnostics = snapshot();
+    throw error;
+  }
 }
 
 export function createWorker(fetcher = fetch) {
   return {
     async fetch(request, env) {
       const url = new URL(request.url);
+      const asset = diagnosticAsset(url.pathname, request.method);
+      if (asset) return asset;
       if (url.pathname === '/healthz' && request.method === 'GET') return json({ status: 'ok', experimental: true });
       if (!['/probe', '/subscription.yaml'].includes(url.pathname)) return json({ error: 'not_found' }, 404);
       if ((url.pathname === '/probe' && request.method !== 'POST') || (url.pathname === '/subscription.yaml' && request.method !== 'GET')) return json({ error: 'method_not_allowed' }, 405);
       try {
         const config = settings(env);
         if (!authorized(request, config, url.pathname === '/subscription.yaml')) return json({ error: 'unauthorized' }, 401);
+        const modes = url.searchParams.getAll('mode');
+        if (url.pathname === '/probe' && (modes.length > 1 || (modes.length && !['download', 'parse', 'merge', 'full'].includes(modes[0])))) {
+          return json({ error: 'invalid_diagnostic_mode' }, 400);
+        }
         // Every authorized invocation requests fresh upstream data; no KV, cron or stale fallback.
-        const result = await generate(env, config, fetcher);
+        const result = await generate(env, config, fetcher, url.pathname === '/probe' ? (modes[0] ?? 'full') : 'full');
         if (url.pathname === '/probe') return json({ ok: true, ...result.diagnostics });
         return new Response(result.yaml, { headers: { ...SECURITY, 'Content-Type': 'application/yaml; charset=utf-8',
           'Content-Disposition': 'inline; filename="subscription.yaml"', 'X-Subscription-Source': 'live',
           'X-Experiment-Engine': 'event-yaml-v2', 'X-Experiment-Added-Nodes': String(result.diagnostics.report.added) } });
       } catch (error) {
         // Never log exception messages, URLs, headers, credentials or YAML.
-        return json({ error: error instanceof SafeError ? error.message : 'internal_error' }, 503);
+        return json({ error: error instanceof SafeError ? error.message : 'internal_error',
+          ...(url.pathname === '/probe' && error instanceof SafeError && error.diagnostics ? { diagnostics: error.diagnostics } : {}) }, 503);
       }
     },
   };

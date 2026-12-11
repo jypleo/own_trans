@@ -142,3 +142,40 @@ unset TOKEN
 - [原生 Fetch](https://developers.cloudflare.com/workers/runtime-apis/fetch/)
 - [Node crypto 兼容](https://developers.cloudflare.com/workers/runtime-apis/nodejs/crypto/)
 - [Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
+
+## 6. 订阅地址校验的脱敏错误码
+
+这组错误来自上游 `getSubscribe` 返回的 `subscribe_url`，不是访问 Worker 的 Token 链接。接口仍返回 HTTP 503 和固定 `error` 字段；不会附加地址、域名、端口值、路径、参数、令牌或原始异常信息。
+
+| 错误码 | 原因 |
+| --- | --- |
+| `invalid_subscription_url_missing` | 字段缺失、null 或空字符串 |
+| `invalid_subscription_url_invalid_type` | 字段不是字符串 |
+| `invalid_subscription_url_control_character` | 含换行、制表符等控制字符 |
+| `invalid_subscription_url_whitespace` | 含空格 |
+| `invalid_subscription_url_backslash` | 含反斜杠 |
+| `invalid_subscription_url_parse_failed` | URL 解析失败（例如无效端口或主机语法） |
+| `invalid_subscription_url_scheme_not_supported` | 不是 HTTP / HTTPS |
+| `invalid_subscription_url_credentials_not_allowed` | URL 内嵌账号密码 |
+| `invalid_subscription_url_fragment_not_allowed` | 含非空 fragment |
+| `invalid_subscription_url_port_not_supported` | 使用当前不支持的非默认端口 |
+| `subscription_host_not_allowlisted` | 下载域名不在预配置允许列表中（沿用原错误码） |
+
+多个问题同时存在时只报告第一个。默认端口按 URL 标准规范化；HTTP 地址仍只升级到同域名 HTTPS，不实际发送 HTTP 请求。未增加重试、缓存或任何放宽安全限制的逻辑。下次失败时只需分享错误 JSON，切勿分享完整订阅链接或 YAML。
+
+## 7. 网页诊断（无需命令行）
+
+部署后打开 Worker 的 `/diagnostics`，在页面内输入已有 `SUBSCRIPTION_TOKEN`。不要把 Token 加到诊断页面的网址里。页面外壳及静态资源公开，但所有实际诊断结果都需要 Bearer 授权；不在页面或源码中嵌入服务器配置。
+
+- 「运行一次」：默认实时完成登录、查询、下载、解析、补全及输出，仅返回脱敏报告，不返回 YAML。
+- 「对照 A / B / C」：分别在下载后、解析后或节点补全后停止；每次都是独立实时请求，不能保证输入相同。
+- 「串行测试 3 次」：间隔 30 秒，失败即停止，无自动重试。不要高频测试上游。
+- 「健康检查」：不向上游请求，也不发送 Token，不能代表生成订阅的性能。
+- 「停止等待」：取消浏览器请求和后续批量测试，不保证 Worker / 上游立即停止运行。
+- 「复制诊断报告」：复制最近最多 30 条结果，包含测试 UTC 时间、HTTP 状态、浏览器耗时、各阶段状态、字节数和节点计数；不含账号、Token、订阅 URL、节点名称或连接参数。503 时保留安全的部分阶段数据；网关 HTML 和原始异常不会显示。
+
+Token 仅留在页面内存，不放入 URL、不使用浏览器持久存储；刷新页面需重新输入。请勿在不可信设备、被扩展注入的浏览器或会记录请求授权的代理中使用。页面不需要 Cloudflare API Token。
+
+`/probe` 默认或 `?mode=full` 保持完整流程；新增 `download` / `parse` / `merge` 模式，均只接受 POST + Bearer。普通订阅接口始终生成完整配置，不受 mode 参数影响。
+
+**所有页面及服务端阶段耗时都是墙钟耗时，不是 Cloudflare 计费 CPU。** Workers 对计时器有限制，纯计算阶段可能显示 0 ms。需要结合 Cloudflare 对应版本/时段的 CPU 指标或生产 CPU Profiler；不同请求的阶段耗时不可直接相减当成 CPU，也不据此承诺免费版可用。

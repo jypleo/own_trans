@@ -227,3 +227,119 @@ text: |
 `;
   assert.deepEqual(parseYaml(input), parse(input));
 });
+
+const invalidSubscriptionCases = [
+  ['missing', undefined, 'invalid_subscription_url_missing'],
+  ['null', null, 'invalid_subscription_url_missing'],
+  ['empty', '', 'invalid_subscription_url_missing'],
+  ['wrong type', { private: 'SUB_SECRET' }, 'invalid_subscription_url_invalid_type'],
+  ['newline', 'https://subscription.provider.example/PRIVATE_PATH?token=SUB_SECRET\n', 'invalid_subscription_url_control_character'],
+  ['space', ' https://subscription.provider.example/PRIVATE_PATH?token=SUB_SECRET', 'invalid_subscription_url_whitespace'],
+  ['backslash', 'https://subscription.provider.example/PRIVATE_PATH\\SUB_SECRET', 'invalid_subscription_url_backslash'],
+  ['malformed', 'https://[PRIVATE_PATH?token=SUB_SECRET', 'invalid_subscription_url_parse_failed'],
+  ['scheme', 'ftp://subscription.provider.example/PRIVATE_PATH?token=SUB_SECRET', 'invalid_subscription_url_scheme_not_supported'],
+  ['credentials', 'https://USER_SECRET:PASS_SECRET@subscription.provider.example/PRIVATE_PATH?token=SUB_SECRET', 'invalid_subscription_url_credentials_not_allowed'],
+  ['fragment', 'https://subscription.provider.example/PRIVATE_PATH?token=SUB_SECRET#FRAGMENT_SECRET', 'invalid_subscription_url_fragment_not_allowed'],
+  ['HTTPS port', 'https://subscription.provider.example:8443/PRIVATE_PATH?token=SUB_SECRET', 'invalid_subscription_url_port_not_supported'],
+  ['HTTP port', 'http://subscription.provider.example:443/PRIVATE_PATH?token=SUB_SECRET', 'invalid_subscription_url_port_not_supported'],
+  ['host', 'https://UNLISTED_SECRET.example/PRIVATE_PATH?token=SUB_SECRET', 'subscription_host_not_allowlisted'],
+];
+for (const [label, value, code] of invalidSubscriptionCases) {
+  test('subscription URL diagnosis identifies ' + label + ' without disclosing the returned URL', async () => {
+    assert.throws(() => subscriptionUrl(value, settings(env)), { message: code });
+    const calls = [];
+    const worker = createWorker(fakeFetch(calls, url => url.endsWith('/getSubscribe')
+      ? Response.json({ data: { uuid: UUID, subscribe_url: value } }) : null));
+    const response = await worker.fetch(req(), env);
+    assert.equal(response.status, 503);
+    const raw = await response.text();
+    assert.deepEqual(JSON.parse(raw), { error: code });
+    assert.equal(calls.length, 3, 'invalid URL must never start subscription download');
+    for (const secret of ['USER_SECRET', 'PASS_SECRET', 'SUB_SECRET', 'PRIVATE_PATH', 'FRAGMENT_SECRET', 'UNLISTED_SECRET', UUID, env.SUBSCRIPTION_TOKEN]) {
+      assert.ok(!raw.includes(secret));
+    }
+  });
+}
+
+test('subscription URL diagnostics preserve allowed URLs and same-host HTTPS upgrade', () => {
+  const config = settings(env);
+  for (const value of ['https://subscription.provider.example/sub?token=x',
+    'https://subscription.provider.example:443/sub?token=x',
+    'http://subscription.provider.example/sub?token=x',
+    'http://subscription.provider.example:80/sub?token=x']) {
+    assert.equal(subscriptionUrl(value, config), 'https://subscription.provider.example/sub?token=x');
+  }
+});
+
+for (const [mode, finalStage] of [['download', 'subscription_download'], ['parse', 'yaml_parse'], ['merge', 'node_merge'], ['full', 'yaml_serialize']]) {
+  test('diagnostic mode ' + mode + ' stops after requested stage and returns no configuration', async () => {
+    const calls = [];
+    const response = await createWorker(fakeFetch(calls)).fetch(req('/probe?mode=' + mode, env.SUBSCRIPTION_TOKEN, 'POST'), env);
+    assert.equal(response.status, 200);
+    const value = await response.json();
+    assert.equal(value.mode, mode);
+    assert.equal(value.completed_stages.at(-1), finalStage);
+    assert.equal(calls.length, 4);
+    assert.ok(value.input_bytes > 0);
+    assert.equal(value.output_bytes > 0, mode === 'full');
+    assert.ok(value.timings.login_body_wall_ms >= 0);
+    assert.ok(value.upstream_bytes.login > 0);
+    assert.equal(value.yaml, undefined);
+    const raw = JSON.stringify(value);
+    for (const secret of [UUID, 'SUB_SECRET', 'AUTH_SECRET', 'special', 'official.example', env.SUBSCRIPTION_TOKEN]) assert.ok(!raw.includes(secret));
+  });
+}
+
+test('partial probes do not parse or merge when not requested', async () => {
+  const fetcher = fakeFetch([], url => url.includes('SUB_SECRET') ? new Response('[invalid yaml') : null);
+  const worker = createWorker(fetcher);
+  assert.equal((await worker.fetch(req('/probe?mode=download', env.SUBSCRIPTION_TOKEN, 'POST'), env)).status, 200);
+  const response = await worker.fetch(req('/probe?mode=parse', env.SUBSCRIPTION_TOKEN, 'POST'), env);
+  assert.equal(response.status, 503);
+  const data = await response.json();
+  assert.equal(data.diagnostics.active_stage, 'yaml_parse');
+  assert.ok(!data.diagnostics.completed_stages.includes('yaml_parse'));
+  assert.ok(data.diagnostics.completed_stages.includes('subscription_download'));
+});
+
+test('invalid and duplicate diagnostic modes are rejected without upstream calls', async () => {
+  const calls = [];
+  const worker = createWorker(fakeFetch(calls));
+  for (const query of ['mode=unknown', 'mode=download&mode=full', 'mode=']) {
+    assert.equal((await worker.fetch(req('/probe?' + query, env.SUBSCRIPTION_TOKEN, 'POST'), env)).status, 400);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('diagnostics static assets are credential-free with restrictive CSP', async () => {
+  const calls = [];
+  const worker = createWorker(fakeFetch(calls));
+  for (const path of ['/diagnostics', '/diagnostics.js', '/diagnostics.css']) {
+    const response = await worker.fetch(new Request('https://worker.example' + path), {});
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store, private');
+    assert.match(response.headers.get('Content-Security-Policy'), /default-src 'none'/);
+    const raw = await response.text();
+    assert.ok(!raw.includes(env.SUBSCRIPTION_TOKEN));
+    assert.ok(!raw.includes('localStorage'));
+    assert.ok(!raw.includes('innerHTML'));
+  }
+  const page = await worker.fetch(new Request('https://worker.example/diagnostics'), {});
+  assert.match(page.headers.get('Content-Security-Policy'), /connect-src 'self'/);
+  assert.equal((await worker.fetch(new Request('https://worker.example/diagnostics', { method: 'POST' }), {})).status, 405);
+  assert.equal(calls.length, 0);
+});
+
+test('probe errors retain only safe partial diagnostics', async () => {
+  const worker = createWorker(fakeFetch([], url => url.endsWith('/getSubscribe')
+    ? Response.json({ data: { uuid: UUID, subscribe_url: null } }) : null));
+  const response = await worker.fetch(req('/probe', env.SUBSCRIPTION_TOKEN, 'POST'), env);
+  assert.equal(response.status, 503);
+  const result = await response.json();
+  assert.equal(result.error, 'invalid_subscription_url_missing');
+  assert.equal(result.diagnostics.active_stage, 'subscription_url_validation');
+  assert.equal(result.diagnostics.stages.subscription_info, 200);
+  const raw = JSON.stringify(result);
+  assert.ok(!raw.includes(UUID));
+  assert.ok(!raw.includes('SUB_SECRET'));
+});

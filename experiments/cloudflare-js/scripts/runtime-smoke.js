@@ -1,5 +1,6 @@
 // Execute the bundled Worker in workerd/Miniflare. All upstream calls are synthetic.
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
@@ -11,7 +12,7 @@ large.name = '2001-rules';
 large.official.rules = [...Array.from({ length: 2000 }, (_, i) => `DOMAIN-SUFFIX,site-${i}.example,DIRECT`), 'MATCH,DIRECT'];
 large.expected.rules = large.official.rules;
 const workloads = [...fixtures, large];
-let fixture = fixtures[0], calls = 0;
+let fixture = fixtures[0], calls = 0, invalidSubscription = false;
 const token = 'synthetic-token-at-least-32-characters';
 const mf = new Miniflare(convertV4MiniflareOptions({
   modules: true,
@@ -24,7 +25,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     calls++;
     const url = new URL(request.url);
     if (url.pathname.endsWith('/login')) return Response.json({ data: { auth_data: 'Bearer SYNTHETIC_AUTH' } });
-    if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixture.uuid, subscribe_url: 'https://subscription.provider.example/sub?token=synthetic' } });
+    if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixture.uuid, subscribe_url: invalidSubscription ? 'https://subscription.provider.example:8443/PRIVATE_PATH?token=SUB_SECRET' : 'https://subscription.provider.example/sub?token=synthetic' } });
     if (url.pathname.endsWith('/fetch')) return Response.json({ data: fixture.nodes });
     assert.equal(url.hostname, 'subscription.provider.example');
     assert.equal(request.headers.get('Authorization'), null);
@@ -48,5 +49,45 @@ try {
   const response = await mf.dispatchFetch('https://worker.example/probe', { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).report.added, fixture.report.added);
+  for (const mode of ['download', 'parse', 'merge', 'full']) {
+    const probe = await mf.dispatchFetch('https://worker.example/probe?mode=' + mode, {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token },
+    });
+    assert.equal(probe.status, 200);
+    const data = await probe.json();
+    assert.equal(data.mode, mode);
+    assert.equal(data.output_bytes > 0, mode === 'full');
+    assert.equal(data.yaml, undefined);
+  }
+  const page = await mf.dispatchFetch('https://worker.example/diagnostics');
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /订阅诊断/);
+  const scriptResponse = await mf.dispatchFetch('https://worker.example/diagnostics.js');
+  assert.equal(scriptResponse.status, 200);
+  const elements = new Map();
+  vm.runInNewContext(await scriptResponse.text(), {
+    document: { getElementById(id) {
+      if (!elements.has(id)) elements.set(id, { value: '', addEventListener() {} });
+      return elements.get(id);
+    } },
+    window: { addEventListener() {} },
+  });
+  assert.equal(elements.get('token').value, '');
+  assert.equal((await mf.dispatchFetch('https://worker.example/diagnostics.css')).status, 200);
+  console.log('workerd diagnostic assets and four probe modes OK');
+  invalidSubscription = true;
+  const before = calls;
+  const invalid = await mf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(invalid.status, 503);
+  assert.deepEqual(await invalid.json(), { error: 'invalid_subscription_url_port_not_supported' });
+  assert.equal(calls - before, 3, 'invalid URL must not trigger download');
+  const failedProbe = await mf.dispatchFetch('https://worker.example/probe', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token },
+  });
+  assert.equal(failedProbe.status, 503);
+  const partial = await failedProbe.json();
+  assert.equal(partial.diagnostics.active_stage, 'subscription_url_validation');
+  assert.ok(!JSON.stringify(partial).includes('SUB_SECRET'));
+  console.log('workerd redacted URL diagnosis OK');
   console.log('workerd live-route smoke passed; zero external upstream requests');
 } finally { await mf.dispose(); }
