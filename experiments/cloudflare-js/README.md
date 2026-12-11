@@ -130,7 +130,7 @@ unset TOKEN
 
 - API 仍固定为配置的合法 HTTPS 域名/443。订阅默认自动使用该 API 登录后返回的下载域名和端口；只发送 HTTPS，同主机 HTTP 地址升级，不发送明文请求。显式填写下载白名单变量时仍启用对应限制。
 - 上游重定向一律拒绝；下载不携带 API 的 Authorization、Cookie 或密码；TLS 校验不关闭。
-- Worker 只使用固定官方 API 登录后返回的下载地址，不提供外部 URL 代理。拒绝所有 IP 字面量（含公网 IP、IPv6、非常规数字 IP）、本机及常见内网域名后缀。使用 Workers 原生 fetch，不做 DNS 解析/IP 固定：仅校验域名格式，不能保证域名不会解析到私网或发生 DNS 重绑定。隔离环境不等于没有 SSRF 风险；自动模式更信任供应商，建议仅自用，不绑定私人网络能力。
+- Worker 只使用固定官方 API 登录后返回的下载地址，不提供外部 URL 代理。允许公网 IPv4 字面量；拒绝私网、回环、链路本地、共享地址、文档/基准测试、组播和保留 IPv4 范围，以及全部 IPv6 字面量、本机及常见内网域名后缀。非常规数字 IP 先按 URL 标准规范化再判断。使用 Workers 原生 fetch，不做 DNS 解析/IP 固定：仅校验域名格式，不能保证域名不会解析到私网或发生 DNS 重绑定。隔离环境不等于没有 SSRF 风险；自动模式更信任供应商，建议仅自用，不绑定私人网络能力。
 - 无 KV、无日志输出、不保留原始上游响应。wrangler 配置默认关闭 Workers Observability 日志；仍需检查账户/域名的其他请求日志、代理和监控，避免记录完整 query Token。
 - 下载接口支持 query Token 或 Bearer（两者不能同时存在，重复 Token 拒绝）；诊断仅允许 `POST` + Bearer。无 CORS 授权，不允许陌生网站读取结果。
 - 实验暂无全局限频/并发锁；持有 Token 的每一次调用都会登录供应商，请勿公开链接或做压力测试。
@@ -159,7 +159,7 @@ unset TOKEN
 | `invalid_subscription_url_credentials_not_allowed` | URL 内嵌账号密码 |
 | `invalid_subscription_url_fragment_not_allowed` | 含非空 fragment |
 | `invalid_subscription_url_port_not_supported` | 升级到 HTTPS 后的目标端口未列入 `SUBSCRIPTION_ALLOWED_PORTS` |
-| `invalid_subscription_url_host_not_public` | 非公网域名格式、IP 字面量或本机/内网后缀 |
+| `invalid_subscription_url_host_not_public` | 非公网域名格式、受限制的 IP 字面量或本机/内网后缀 |
 | `subscription_host_not_allowlisted` | 下载域名不在预配置允许列表中（沿用原错误码） |
 
 多个问题同时存在时只报告第一个。默认端口按 URL 标准规范化；HTTP 地址仍只升级到同域名 HTTPS，不实际发送 HTTP 请求。未增加重试或缓存。默认不维护下载域名和端口白名单；填写可选变量时，域名及端口白名单分别生效。HTTP 默认端口 80 升级为 HTTPS 443；HTTP 显式 443 也升级为 HTTPS 443，其他显式端口升级时保留并检查可选端口白名单；始终不发送明文请求。诊断字段表示上游原始地址的协议和有效端口（HTTP 默认 80，HTTPS 默认 443），不是完整 URL。
@@ -195,4 +195,8 @@ Token 仅留在页面内存，不放入 URL、不使用浏览器持久存储；�
 
 ### 主机名格式被拒绝时的诊断
 
-`invalid_subscription_url_host_not_public` 表示地址未通过本地格式策略，不等于已确认解析到私网。策略也拒绝公网 IP 字面量及非标准域名格式。授权 `/probe` 新增 `rejected_subscription_host`：固定 `reason` 为 `ip_literal`、`local_or_reserved_suffix` 或 `hostname_syntax`；仅在主机名符合受限字符集且不超过 253 字符时显示规范化 `hostname`。例如整数 IP 会显示 URL 标准化后的点分 IP。路径、query、账号密码、fragment 不显示，凭据/fragment 校验早于此诊断；普通订阅错误仍只返回固定错误码。此改动不放宽地址策略，需根据报告决定下一步，而非自动认定为内网或自动放行。
+`invalid_subscription_url_host_not_public` 表示地址未通过本地格式策略，不等于已确认解析到私网。策略允许公网 IPv4，但拒绝受限制的 IPv4、IPv6 字面量及非标准域名格式。授权 `/probe` 新增 `rejected_subscription_host`：固定 `reason` 为 `ip_literal`、`local_or_reserved_suffix` 或 `hostname_syntax`；仅在主机名符合受限字符集且不超过 253 字符时显示规范化 `hostname`。例如整数 IP 会显示 URL 标准化后的点分 IP。路径、query、账号密码、fragment 不显示，凭据/fragment 校验早于此诊断；普通订阅错误仍只返回固定错误码。此改动不放宽地址策略，需根据报告决定下一步，而非自动认定为内网或自动放行。
+
+### 公网 IPv4 下载支持
+
+若官方 API 返回公网 IPv4 而非域名，自动模式现在允许通过 HTTPS 下载（可带非默认端口），不要求预知域名。仍拒绝私网、回环、链路本地、CGNAT、文档、基准测试、组播及保留范围；IPv6 字面量暂不支持。显式填写白名单时仍分别校验目标和端口。平台 TLS 验证不关闭：如果服务商证书不支持 IP 地址，仍会出现网络/TLS 错误，不使用 HTTP 降级或跳过验证。

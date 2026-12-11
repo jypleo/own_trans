@@ -25,9 +25,9 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     calls++;
     const url = new URL(request.url);
     if (url.pathname.endsWith('/login')) return Response.json({ data: { auth_data: 'Bearer SYNTHETIC_AUTH' } });
-    if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixture.uuid, subscribe_url: invalidSubscription ? 'https://127.0.0.1/PRIVATE_PATH?token=SUB_SECRET' : 'https://rotating.provider.example:8443/sub?token=synthetic' } });
+    if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixture.uuid, subscribe_url: invalidSubscription ? 'https://127.0.0.1/PRIVATE_PATH?token=SUB_SECRET' : 'https://93.184.216.34:8443/sub?token=synthetic' } });
     if (url.pathname.endsWith('/fetch')) return Response.json({ data: fixture.nodes });
-    assert.equal(url.hostname, 'rotating.provider.example');
+    assert.equal(url.hostname, '93.184.216.34');
     assert.equal(url.protocol, 'https:');
     assert.equal(url.port, '8443');
     assert.equal(request.headers.get('Authorization'), null);

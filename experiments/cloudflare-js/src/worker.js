@@ -13,6 +13,20 @@ const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { ...SECURITY, 'Content-Type': 'application/json; charset=utf-8' },
 });
 
+// Conservative globally routable IPv4 policy. URL() normalizes integer/hex
+// forms before this check, so alternate spellings cannot bypass blocked ranges.
+function publicIPv4(host) {
+  if (isIP(host) !== 4) return false;
+  const [a, b, c] = host.split('.').map(Number);
+  return !(a === 0 || a === 10 || a === 127 || a >= 224
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && ((b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99) || b === 168))
+    || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100)))
+    || (a === 203 && b === 0 && c === 113));
+}
+
 export function settings(env) {
   const token = env.SUBSCRIPTION_TOKEN;
   if (typeof token !== 'string' || token.length < 32 || !/^[\x21-\x7e]+$/.test(token)) fail('invalid_subscription_token');
@@ -21,7 +35,7 @@ export function settings(env) {
   try { api = new URL(env.PROVIDER_API_BASE); } catch { fail('invalid_api_base'); }
   if (api.protocol !== 'https:' || api.username || api.password || api.port || api.pathname !== '/' || api.search || api.hash || !publicHostname(api.hostname)) fail('invalid_api_base');
   const hosts = (env.SUBSCRIPTION_ALLOWED_HOSTS ?? '').split(',').map(h => h.trim().toLowerCase()).filter(Boolean);
-  if (hosts.some(h => !publicHostname(h))) fail('invalid_subscription_allowed_hosts');
+  if (hosts.some(h => !publicHostname(h) && !publicIPv4(h))) fail('invalid_subscription_allowed_hosts');
   const portValues = String(env.SUBSCRIPTION_ALLOWED_PORTS ?? '').trim()
     ? String(env.SUBSCRIPTION_ALLOWED_PORTS).split(',').map(p => p.trim()) : [];
   if (portValues.some(p => !/^[1-9][0-9]{0,4}$/.test(p) || Number(p) > 65535)) fail('invalid_subscription_allowed_ports');
@@ -60,7 +74,7 @@ export function subscriptionUrl(value, config, onTarget = () => {}, onRejectedHo
   if (!['http:', 'https:'].includes(url.protocol)) fail('invalid_subscription_url_scheme_not_supported');
   if (url.username || url.password) fail('invalid_subscription_url_credentials_not_allowed');
   if (url.hash) fail('invalid_subscription_url_fragment_not_allowed');
-  if (!publicHostname(url.hostname) || /(?:^|\.)(?:home\.arpa|onion)$/i.test(url.hostname)) {
+  if ((!publicHostname(url.hostname) && !publicIPv4(url.hostname)) || /(?:^|\.)(?:home\.arpa|onion)$/i.test(url.hostname)) {
     const hostname = url.hostname.toLowerCase();
     const ip = isIP(hostname.replace(/^\[|\]$/g, ''));
     const reserved = /(?:^|\.)(?:localhost|local|internal|invalid|test|home\.arpa|onion)\.?$/i.test(hostname);
@@ -69,7 +83,7 @@ export function subscriptionUrl(value, config, onTarget = () => {}, onRejectedHo
     fail('invalid_subscription_url_host_not_public');
   }
   if (config.hosts.length && !config.hosts.includes(url.hostname.toLowerCase())) fail('subscription_host_not_allowlisted');
-  // Only expose validated public-hostname target fields, never arbitrary upstream strings.
+  // Only expose validated download target fields, never arbitrary upstream strings.
   onTarget({ scheme: url.protocol.slice(0, -1), hostname: url.hostname.toLowerCase(),
     port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)) });
   // Same-host upgrade, exactly as Docker: no plaintext request or redirects.

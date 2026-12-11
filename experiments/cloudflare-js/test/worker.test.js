@@ -445,7 +445,7 @@ test('automatic mode still rejects credentials, fragments, schemes and redirects
 
 for (const [hostname, reason, normalized] of [
   ['127.0.0.1', 'ip_literal', '127.0.0.1'],
-  ['8.8.8.8', 'ip_literal', '8.8.8.8'],
+  ['198.18.0.1', 'ip_literal', '198.18.0.1'],
   ['2130706433', 'ip_literal', '127.0.0.1'],
   ['[::1]', 'ip_literal', '[::1]'],
   ['download_host.example', 'hostname_syntax', 'download_host.example'],
@@ -467,3 +467,39 @@ for (const [hostname, reason, normalized] of [
     assert.deepEqual(await ordinary.json(), { error: 'invalid_subscription_url_host_not_public' });
   });
 }
+
+test('automatic subscription accepts public IPv4 with nondefault HTTPS port', async () => {
+  const calls = [];
+  const worker = createWorker(fakeFetch(calls, url => url.endsWith('/getSubscribe')
+    ? Response.json({ data: { uuid: UUID, subscribe_url: 'https://93.184.216.34:8443/PRIVATE_PATH?token=SUB_SECRET' } }) : null));
+  const response = await worker.fetch(req('/probe?mode=parse', env.SUBSCRIPTION_TOKEN, 'POST'), automaticEnv());
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.subscription_target.hostname, '93.184.216.34');
+  assert.equal(data.completed_stages.at(-1), 'yaml_parse');
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].options.headers.Authorization, undefined);
+  assert.equal(calls[3].options.headers.Cookie, undefined);
+  assert.equal(calls[3].options.redirect, 'manual');
+  assert.ok(!JSON.stringify(data).includes('SUB_SECRET'));
+});
+for (const host of ['0.0.0.0', '10.255.255.255', '100.64.0.1', '100.127.255.255', '127.255.255.255', '169.254.169.254', '172.16.0.1', '172.31.255.255', '192.0.0.1', '192.0.2.1', '192.88.99.1', '192.168.255.255', '198.18.0.1', '198.19.255.255', '198.51.100.1', '203.0.113.1', '224.0.0.1', '255.255.255.255']) {
+  test('special IPv4 remains rejected: ' + host, () => {
+    assert.throws(() => subscriptionUrl('https://' + host + '/sub', settings(automaticEnv())), { message: 'invalid_subscription_url_host_not_public' });
+  });
+}
+
+test('strict whitelist continues to restrict public IP targets', () => {
+  assert.throws(() => subscriptionUrl('https://93.184.216.34/sub', settings(env)), { message: 'subscription_host_not_allowlisted' });
+  assert.equal(subscriptionUrl('https://93.184.216.34/sub', settings({ ...automaticEnv(), SUBSCRIPTION_ALLOWED_HOSTS: '93.184.216.34' })), 'https://93.184.216.34/sub');
+});
+test('TLS or certificate errors for public IP are not bypassed or retried', async () => {
+  const calls = [];
+  const fetcher = fakeFetch(calls, url => {
+    if (url.endsWith('/getSubscribe')) return Response.json({ data: { uuid: UUID, subscribe_url: 'https://93.184.216.34/sub' } });
+    if (url.startsWith('https://93.184.216.34/')) throw new Error('private TLS error');
+  });
+  const response = await createWorker(fetcher).fetch(req(), automaticEnv());
+  assert.deepEqual(await response.json(), { error: 'upstream_network_or_tls_error_stage_subscription_download' });
+  assert.equal(calls.length, 4);
+});
