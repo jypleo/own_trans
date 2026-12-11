@@ -12,3 +12,9 @@ secrets/
 build/
 dist/
 .DS_Store
+# Standalone Cloudflare experiment (never ship credentials or local state).
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example

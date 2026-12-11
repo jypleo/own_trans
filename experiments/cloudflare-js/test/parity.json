@@ -1,0 +1,693 @@
+[
+  {
+    "name": "anytls",
+    "uuid": "12345678-1234-4123-8123-123456789abc",
+    "nodes": [
+      {
+        "id": 1,
+        "name": "normal",
+        "type": "v2node",
+        "protocol": "trojan",
+        "host": "different-api.example",
+        "port": 443
+      },
+      {
+        "id": 2,
+        "name": "special-客户端",
+        "type": "v2node",
+        "protocol": "anytls",
+        "host": "api.example",
+        "port": 8443,
+        "server_port": 12345,
+        "tls": 1,
+        "tls_settings": {
+          "allow_insecure": "0",
+          "server_name": "sni.example"
+        },
+        "network": "tcp"
+      }
+    ],
+    "official": {
+      "proxies": [
+        {
+          "name": "normal",
+          "type": "trojan",
+          "server": "official.example",
+          "port": 443,
+          "password": "12345678-1234-4123-8123-123456789abc"
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 节点选择",
+          "type": "select",
+          "proxies": [
+            "normal"
+          ]
+        },
+        {
+          "name": "auto",
+          "type": "url-test",
+          "proxies": [
+            "normal"
+          ]
+        }
+      ],
+      "rules": [
+        "MATCH,🚀 节点选择"
+      ]
+    },
+    "expected": {
+      "proxies": [
+        {
+          "name": "normal",
+          "type": "trojan",
+          "server": "official.example",
+          "port": 443,
+          "password": "12345678-1234-4123-8123-123456789abc"
+        },
+        {
+          "name": "special-客户端",
+          "type": "anytls",
+          "server": "api.example",
+          "port": 8443,
+          "udp": true,
+          "password": "12345678-1234-4123-8123-123456789abc",
+          "sni": "sni.example",
+          "skip-cert-verify": false,
+          "client-fingerprint": "chrome"
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 节点选择",
+          "type": "select",
+          "proxies": [
+            "normal",
+            "special-客户端"
+          ]
+        },
+        {
+          "name": "auto",
+          "type": "url-test",
+          "proxies": [
+            "normal"
+          ]
+        }
+      ],
+      "rules": [
+        "MATCH,🚀 节点选择"
+      ]
+    },
+    "report": {
+      "api_nodes": 2,
+      "official_nodes": 1,
+      "added": 1,
+      "total": 2,
+      "credential_matches": 1,
+      "ss2022_derived": 0
+    }
+  },
+  {
+    "name": "trojan-stale-reality",
+    "uuid": "12345678-1234-4123-8123-123456789abc",
+    "nodes": [
+      {
+        "id": 1,
+        "name": "normal",
+        "type": "v2node",
+        "protocol": "trojan",
+        "host": "different-api.example",
+        "port": 443
+      },
+      {
+        "id": 2,
+        "name": "special-客户端",
+        "type": "v2node",
+        "protocol": "trojan",
+        "host": "api.example",
+        "port": 8443,
+        "server_port": 12345,
+        "tls": 1,
+        "tls_settings": {
+          "allow_insecure": "0",
+          "server_name": "sni.example",
+          "public_key": "synthetic-public-key",
+          "short_id": "abcd"
+        },
+        "network": "tcp"
+      }
+    ],
+    "official": {
+      "proxies": [
+        {
+          "name": "normal",
+          "type": "trojan",
+          "server": "official.example",
+          "port": 443,
+          "password": "12345678-1234-4123-8123-123456789abc"
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 节点选择",
+          "type": "select",
+          "proxies": [
+            "normal"
+          ]
+        },
+        {
+          "name": "auto",
+          "type": "url-test",
+          "proxies": [
+            "normal"
+          ]
+        }
+      ],
+      "rules": [
+        "MATCH,🚀 节点选择"
+      ]
+    },
+    "expected": {
+      "proxies": [
+        {
+          "name": "normal",
+          "type": "trojan",
+          "server": "official.example",
+          "port": 443,
+          "password": "12345678-1234-4123-8123-123456789abc"
+        },
+        {
+          "name": "special-客户端",
+          "type": "trojan",
+          "server": "api.example",
+          "port": 8443,
+          "udp": true,
+          "password": "12345678-1234-4123-8123-123456789abc",
+          "sni": "sni.example",
+          "skip-cert-verify": false
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 节点选择",
+          "type": "select",
+          "proxies": [
+            "normal",
+            "special-客户端"
+          ]
+        },
+        {
+          "name": "auto",
+          "type": "url-test",
+          "proxies": [
+            "normal"
+          ]
+        }
+      ],
+      "rules": [
+        "MATCH,🚀 节点选择"
+      ]
+    },
+    "report": {
+      "api_nodes": 2,
+      "official_nodes": 1,
+      "added": 1,
+      "total": 2,
+      "credential_matches": 1,
+      "ss2022_derived": 0
+    }
+  },
+  {
+    "name": "trojan-reality",
+    "uuid": "12345678-1234-4123-8123-123456789abc",
+    "nodes": [
+      {
+        "id": 1,
+        "name": "normal",
+        "type": "v2node",
+        "protocol": "trojan",
+        "host": "different-api.example",
+        "port": 443
+      },
+      {
+        "id": 2,
+        "name": "special-客户端",
+        "type": "v2node",
+        "protocol": "trojan",
+        "host": "api.example",
+        "port": 8443,
+        "server_port": 12345,
+        "tls": 2,
+        "tls_settings": {
+          "allow_insecure": "0",
+          "server_name": "sni.example",
+          "public_key": "synthetic-public-key",
+          "short_id": "abcd"
+        },
+        "network": "tcp"
+      }
+    ],
+    "official": {
+      "proxies": [
+        {
+          "name": "normal",
+          "type": "trojan",
+          "server": "official.example",
+          "port": 443,
+          "password": "12345678-1234-4123-8123-123456789abc"
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 节点选择",
+          "type": "select",
+          "proxies": [
+            "normal"
+          ]
+        },
+        {
+          "name": "auto",
+          "type": "url-test",
+          "proxies": [
+            "normal"
+          ]
+        }
+      ],
+      "rules": [
+        "MATCH,🚀 节点选择"
+      ]
+    },
+    "expected": {
+      "proxies": [
+        {
+          "name": "normal",
+          "type": "trojan",
+          "server": "official.example",
+          "port": 443,
+          "password": "12345678-1234-4123-8123-123456789abc"
+        },
+        {
+          "name": "special-客户端",
+          "type": "trojan",
+          "server": "api.example",
+          "port": 8443,
+          "udp": true,
+          "password": "12345678-1234-4123-8123-123456789abc",
+          "sni": "sni.example",
+          "skip-cert-verify": false,
+          "reality-opts": {
+            "public-key": "synthetic-public-key",
+            "short-id": "abcd"
+          }
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 节点选择",
+          "type": "select",
+          "proxies": [
+            "normal",
+            "special-客户端"
+          ]
+        },
+        {
+          "name": "auto",
+          "type": "url-test",
+          "proxies": [
+            "normal"
+          ]
+        }
+      ],
+      "rules": [
+        "MATCH,🚀 节点选择"
+      ]
+    },
+    "report": {
+      "api_nodes": 2,
+      "official_nodes": 1,
+      "added": 1,
+      "total": 2,
+      "credential_matches": 1,
+      "ss2022_derived": 0
+    }
+  },
+  {
+    "name": "ss2022-128",
+    "uuid": "12345678-1234-4123-8123-123456789abc",
+    "nodes": [
+      {
+        "id": 1,
+        "name": "normal",
+        "type": "v2node",
+        "protocol": "trojan",
+        "host": "different-api.example",
+        "port": 443
+      },
+      {
+        "id": 2,
+        "name": "special-客户端",
+        "type": "shadowsocks",
+        "protocol": "anytls",
+        "host": "api.example",
+        "port": 8443,
+        "server_port": 12345,
+        "tls": 1,
+        "tls_settings": {
+          "allow_insecure": "0",
+          "server_name": "sni.example"
+        },
+        "network": "tcp",
+        "cipher": "2022-blake3-aes-128-gcm",
+        "created_at": 1700000000,
+        "parent_id": null
+      }
+    ],
+    "official": {
+      "proxies": [
+        {
+          "name": "normal",
+          "type": "trojan",
+          "server": "official.example",
+          "port": 443,
+          "password": "12345678-1234-4123-8123-123456789abc"
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 节点选择",
+          "type": "select",
+          "proxies": [
+            "normal"
+          ]
+        },
+        {
+          "name": "auto",
+          "type": "url-test",
+          "proxies": [
+            "normal"
+          ]
+        }
+      ],
+      "rules": [
+        "MATCH,🚀 节点选择"
+      ]
+    },
+    "expected": {
+      "proxies": [
+        {
+          "name": "normal",
+          "type": "trojan",
+          "server": "official.example",
+          "port": 443,
+          "password": "12345678-1234-4123-8123-123456789abc"
+        },
+        {
+          "name": "special-客户端",
+          "type": "ss",
+          "server": "api.example",
+          "port": 8443,
+          "udp": true,
+          "cipher": "2022-blake3-aes-128-gcm",
+          "password": "MjQ5MjBkZWNmODNmNjk2MA==:MTIzNDU2NzgtMTIzNC00MQ=="
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 节点选择",
+          "type": "select",
+          "proxies": [
+            "normal",
+            "special-客户端"
+          ]
+        },
+        {
+          "name": "auto",
+          "type": "url-test",
+          "proxies": [
+            "normal"
+          ]
+        }
+      ],
+      "rules": [
+        "MATCH,🚀 节点选择"
+      ]
+    },
+    "report": {
+      "api_nodes": 2,
+      "official_nodes": 1,
+      "added": 1,
+      "total": 2,
+      "credential_matches": 1,
+      "ss2022_derived": 1
+    }
+  },
+  {
+    "name": "ss2022-256",
+    "uuid": "12345678-1234-4123-8123-123456789abc",
+    "nodes": [
+      {
+        "id": 1,
+        "name": "normal",
+        "type": "v2node",
+        "protocol": "trojan",
+        "host": "different-api.example",
+        "port": 443
+      },
+      {
+        "id": 2,
+        "name": "special-客户端",
+        "type": "shadowsocks",
+        "protocol": "anytls",
+        "host": "api.example",
+        "port": 8443,
+        "server_port": 12345,
+        "tls": 1,
+        "tls_settings": {
+          "allow_insecure": "0",
+          "server_name": "sni.example"
+        },
+        "network": "tcp",
+        "cipher": "2022-blake3-aes-256-gcm",
+        "created_at": 1700000000,
+        "parent_id": null
+      }
+    ],
+    "official": {
+      "proxies": [
+        {
+          "name": "normal",
+          "type": "trojan",
+          "server": "official.example",
+          "port": 443,
+          "password": "12345678-1234-4123-8123-123456789abc"
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 节点选择",
+          "type": "select",
+          "proxies": [
+            "normal"
+          ]
+        },
+        {
+          "name": "auto",
+          "type": "url-test",
+          "proxies": [
+            "normal"
+          ]
+        }
+      ],
+      "rules": [
+        "MATCH,🚀 节点选择"
+      ]
+    },
+    "expected": {
+      "proxies": [
+        {
+          "name": "normal",
+          "type": "trojan",
+          "server": "official.example",
+          "port": 443,
+          "password": "12345678-1234-4123-8123-123456789abc"
+        },
+        {
+          "name": "special-客户端",
+          "type": "ss",
+          "server": "api.example",
+          "port": 8443,
+          "udp": true,
+          "cipher": "2022-blake3-aes-256-gcm",
+          "password": "MjQ5MjBkZWNmODNmNjk2MGI4MGY3MzdhMjhlZWFmYzE=:MTIzNDU2NzgtMTIzNC00MTIzLTgxMjMtMTIzNDU2Nzg="
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 节点选择",
+          "type": "select",
+          "proxies": [
+            "normal",
+            "special-客户端"
+          ]
+        },
+        {
+          "name": "auto",
+          "type": "url-test",
+          "proxies": [
+            "normal"
+          ]
+        }
+      ],
+      "rules": [
+        "MATCH,🚀 节点选择"
+      ]
+    },
+    "report": {
+      "api_nodes": 2,
+      "official_nodes": 1,
+      "added": 1,
+      "total": 2,
+      "credential_matches": 1,
+      "ss2022_derived": 1
+    }
+  },
+  {
+    "name": "ss2022-parent",
+    "uuid": "12345678-1234-4123-8123-123456789abc",
+    "nodes": [
+      {
+        "id": 1,
+        "name": "normal",
+        "type": "v2node",
+        "protocol": "trojan",
+        "host": "different-api.example",
+        "port": 443
+      },
+      {
+        "id": 2,
+        "name": "special-客户端",
+        "type": "shadowsocks",
+        "protocol": "anytls",
+        "host": "api.example",
+        "port": 8443,
+        "server_port": 12345,
+        "tls": 1,
+        "tls_settings": {
+          "allow_insecure": "0",
+          "server_name": "sni.example"
+        },
+        "network": "tcp",
+        "cipher": "2022-blake3-aes-128-gcm",
+        "created_at": 1700000000,
+        "parent_id": 3
+      },
+      {
+        "id": 3,
+        "name": "parent",
+        "type": "shadowsocks",
+        "protocol": "anytls",
+        "host": "api.example",
+        "port": 8443,
+        "server_port": 12345,
+        "tls": 1,
+        "tls_settings": {
+          "allow_insecure": "0",
+          "server_name": "sni.example"
+        },
+        "network": "tcp",
+        "cipher": "2022-blake3-aes-128-gcm",
+        "created_at": 1700000000,
+        "parent_id": null
+      }
+    ],
+    "official": {
+      "proxies": [
+        {
+          "name": "normal",
+          "type": "trojan",
+          "server": "official.example",
+          "port": 443,
+          "password": "12345678-1234-4123-8123-123456789abc"
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 节点选择",
+          "type": "select",
+          "proxies": [
+            "normal"
+          ]
+        },
+        {
+          "name": "auto",
+          "type": "url-test",
+          "proxies": [
+            "normal"
+          ]
+        }
+      ],
+      "rules": [
+        "MATCH,🚀 节点选择"
+      ]
+    },
+    "expected": {
+      "proxies": [
+        {
+          "name": "normal",
+          "type": "trojan",
+          "server": "official.example",
+          "port": 443,
+          "password": "12345678-1234-4123-8123-123456789abc"
+        },
+        {
+          "name": "special-客户端",
+          "type": "ss",
+          "server": "api.example",
+          "port": 8443,
+          "udp": true,
+          "cipher": "2022-blake3-aes-128-gcm",
+          "password": "MjQ5MjBkZWNmODNmNjk2MA==:MTIzNDU2NzgtMTIzNC00MQ=="
+        },
+        {
+          "name": "parent",
+          "type": "ss",
+          "server": "api.example",
+          "port": 8443,
+          "udp": true,
+          "cipher": "2022-blake3-aes-128-gcm",
+          "password": "MjQ5MjBkZWNmODNmNjk2MA==:MTIzNDU2NzgtMTIzNC00MQ=="
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 节点选择",
+          "type": "select",
+          "proxies": [
+            "normal",
+            "special-客户端",
+            "parent"
+          ]
+        },
+        {
+          "name": "auto",
+          "type": "url-test",
+          "proxies": [
+            "normal"
+          ]
+        }
+      ],
+      "rules": [
+        "MATCH,🚀 节点选择"
+      ]
+    },
+    "report": {
+      "api_nodes": 3,
+      "official_nodes": 1,
+      "added": 2,
+      "total": 3,
+      "credential_matches": 1,
+      "ss2022_derived": 2
+    }
+  }
+]

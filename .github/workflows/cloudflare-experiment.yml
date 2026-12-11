@@ -1,0 +1,36 @@
+name: Test Cloudflare JS experiment (no deployment)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'experiments/cloudflare-js/**'
+      - '.github/workflows/cloudflare-experiment.yml'
+  pull_request:
+    paths:
+      - 'experiments/cloudflare-js/**'
+      - '.github/workflows/cloudflare-experiment.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-experiment:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: experiments/cloudflare-js
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: experiments/cloudflare-js/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run smoke
+      - run: npm run bench

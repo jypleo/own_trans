@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { parse } from 'yaml';
+import { createWorker, settings, subscriptionUrl, generate } from '../src/worker.js';
+import { buildComplete, parseYaml, SafeError, serialize } from '../src/core.js';
+
+const UUID = '12345678-1234-4123-8123-123456789abc';
+export const env = { PROVIDER_EMAIL: 'EMAIL_SECRET', PROVIDER_PASSWORD: 'PASSWORD_SECRET',
+  PROVIDER_API_BASE: 'https://api.provider.example', SUBSCRIPTION_ALLOWED_HOSTS: 'subscription.provider.example',
+  SUBSCRIPTION_TOKEN: 'secret-token-at-least-32-characters-123', PROVIDER_USER_AGENT: 'private-client/1.0' };
+const base = () => ({ proxies: [{ name: 'normal', type: 'trojan', server: 'official.example', port: 443, password: UUID }],
+  'proxy-groups': [{ name: '🚀 节点选择', type: 'select', proxies: ['normal'] }], rules: ['MATCH,🚀 节点选择'],
+  dns: { enable: true, nameserver: ['https://dns.example/dns-query'] } });
+const apiNodes = () => [{ name: 'normal', type: 'trojan' }, { name: 'special', type: 'v2node', protocol: 'anytls',
+  host: 'api.example', port: 8443, server_port: 12345, network: 'tcp', tls: 1, tls_settings: { server_name: 'sni.example', allow_insecure: 'false' } }];
+const req = (path = '/subscription.yaml', token = env.SUBSCRIPTION_TOKEN, method = 'GET') => new Request('https://worker.example' + path,
+  { method, headers: { Authorization: 'Bearer ' + token } });
+function fakeFetch(calls = [], override = () => null) {
+  return async (url, options) => {
+    calls.push({ url, options });
+    const custom = override(url, options);
+    if (custom) return custom;
+    if (url.endsWith('/login')) return Response.json({ data: { auth_data: 'Bearer AUTH_SECRET' } }, { headers: { 'Set-Cookie': 'COOKIE_SECRET' } });
+    if (url.endsWith('/getSubscribe')) return Response.json({ data: { uuid: UUID, subscribe_url: 'http://subscription.provider.example/sub?token=SUB_SECRET' } });
+    if (url.endsWith('/fetch')) return Response.json({ data: apiNodes() });
+    return new Response(serialize(base()));
+  };
+}
+
+test('live subscription adds missing nodes and preserves DNS, rules and official nodes', async () => {
+  const calls = [];
+  const worker = createWorker(fakeFetch(calls));
+  const response = await worker.fetch(req(), env);
+  assert.equal(response.status, 200);
+  const value = parse(await response.text());
+  assert.equal(value.proxies.length, 2);
+  assert.deepEqual(value.proxies[0], base().proxies[0]);
+  assert.deepEqual(value.dns, base().dns);
+  assert.deepEqual(value.rules, base().rules);
+  assert.equal(value.proxies[1].port, 8443);
+  assert.equal(value.proxies[1]['skip-cert-verify'], false);
+  assert.deepEqual(value['proxy-groups'][0].proxies, ['normal', 'special']);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[0].options.headers['User-Agent'], env.PROVIDER_USER_AGENT);
+  assert.equal(JSON.parse(calls[0].options.body).password, env.PROVIDER_PASSWORD);
+  assert.equal(calls[1].options.headers.Authorization, 'Bearer AUTH_SECRET');
+  assert.equal(calls[3].options.headers.Authorization, undefined);
+  assert.equal(calls[3].options.headers.Cookie, undefined);
+  assert.equal(calls[3].options.headers['User-Agent'], 'Clash.Meta');
+  assert.ok(calls[3].url.startsWith('https://'));
+  assert.ok(calls.every(c => c.options.redirect === 'manual' && c.options.credentials === 'omit'));
+  assert.equal(response.headers.get('Cache-Control'), 'no-store, private');
+  await worker.fetch(req(), env);
+  assert.equal(calls.length, 8, 'every request must fetch live, not reuse a cache');
+});
+
+test('probe returns counters only, never credentials or subscription URL', async () => {
+  const response = await createWorker(fakeFetch()).fetch(req('/probe', env.SUBSCRIPTION_TOKEN, 'POST'), env);
+  assert.equal(response.status, 200);
+  const raw = await response.text();
+  assert.equal(JSON.parse(raw).report.added, 1);
+  assert.match(JSON.parse(raw).timing_note, /NOT.*CPU/);
+  for (const secret of ['EMAIL_SECRET', 'PASSWORD_SECRET', 'AUTH_SECRET', 'SUB_SECRET', 'COOKIE_SECRET', UUID]) assert.ok(!raw.includes(secret));
+});
+
+test('health and unauthorized routes do not contact upstream', async () => {
+  const calls = [];
+  const worker = createWorker(fakeFetch(calls));
+  assert.equal((await worker.fetch(new Request('https://worker.example/healthz'), {})).status, 200);
+  for (const request of [req('/subscription.yaml', 'wrong'), req('/subscription.yaml?token=x'),
+    req('/subscription.yaml?token=x&token=y'), new Request('https://worker.example/subscription.yaml'),
+    new Request('https://worker.example/probe?token=' + env.SUBSCRIPTION_TOKEN, { method: 'POST' })]) {
+    assert.equal((await worker.fetch(request, env)).status, 401);
+  }
+  assert.equal((await worker.fetch(req('/probe'), env)).status, 405);
+  assert.equal((await worker.fetch(req('/unknown'), env)).status, 404);
+  assert.equal(calls.length, 0);
+});
+
+test('subscription query token accepted only without header', async () => {
+  const request = new Request('https://worker.example/subscription.yaml?token=' + env.SUBSCRIPTION_TOKEN);
+  assert.equal((await createWorker(fakeFetch()).fetch(request, env)).status, 200);
+});
+
+for (const [suffix, stage] of [['/login', 'login'], ['/getSubscribe', 'subscription_info'], ['/fetch', 'node_list'], ['SUB_SECRET', 'subscription_download']]) {
+  test(`safe HTTP errors identify ${stage} without following redirects`, async () => {
+    const worker = createWorker(fakeFetch([], url => url.includes(suffix) ? new Response('PASSWORD_SECRET', { status: 302, headers: { Location: 'https://evil.example' } }) : null));
+    const response = await worker.fetch(req(), env);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: `upstream_http_302_stage_${stage}` });
+  });
+}
+
+for (const url of ['https://evil.example/sub', 'https://subscription.provider.example:444/sub', 'https://user:pass@subscription.provider.example/sub',
+  'file:///tmp/private', 'https://subscription.provider.example/sub#frag', 'http://subscription.provider.example:443/sub', 'https://subscription.provider.example/sub\n']) {
+  test('unsafe subscription URL rejected: ' + url.replace(/\/sub.*/, ''), () => {
+    assert.throws(() => subscriptionUrl(url, settings(env)), SafeError);
+  });
+}
+
+for (const change of [{ SUBSCRIPTION_TOKEN: 'short' }, { PROVIDER_API_BASE: 'http://api.example' },
+  { PROVIDER_API_BASE: 'https://127.0.0.1' }, { PROVIDER_API_BASE: 'https://localhost' },
+  { SUBSCRIPTION_ALLOWED_HOSTS: '*.example' }, { SUBSCRIPTION_ALLOWED_HOSTS: 'host.example:443' },
+  { PROVIDER_USER_AGENT: 'bad\nSECRET' }]) {
+  test('invalid environment safely rejected: ' + Object.keys(change)[0], async () => {
+    const calls = [];
+    assert.equal((await createWorker(fakeFetch(calls)).fetch(req(), { ...env, ...change })).status, 503);
+    assert.equal(calls.length, 0);
+  });
+}
+
+for (const input of ['a: 1\na: 2', 'a: &x [1]\nb: *x', '!!python/object:unsafe {}', '[1,2]', 'a: [unterminated', '1: value']) {
+  test('strict YAML rejects unsafe or ambiguous input: ' + input.slice(0, 16), () => assert.throws(() => parseYaml(input), SafeError));
+}
+
+test('network exceptions never echo raw error', async () => {
+  const worker = createWorker(async () => { throw new Error('PASSWORD_SECRET SUB_SECRET'); });
+  const response = await worker.fetch(req(), env);
+  assert.deepEqual(await response.json(), { error: 'upstream_network_or_tls_error_stage_login' });
+});
+
+test('total request timeout includes streamed body', async () => {
+  const fetcher = async (_, options) => new Response(new ReadableStream({ start(controller) {
+    options.signal.addEventListener('abort', () => controller.error(new Error('SUB_SECRET')));
+  } }));
+  await assert.rejects(() => generate(env, { ...settings(env), timeout: 0.005 }, fetcher), { message: 'upstream_timeout_stage_login' });
+});
+
+test('oversized upstream response rejected before reading', async () => {
+  const worker = createWorker(async () => new Response('SECRET', { headers: { 'Content-Length': String(3 * 1024 * 1024) } }));
+  const response = await worker.fetch(req(), env);
+  assert.deepEqual(await response.json(), { error: 'upstream_response_too_large_stage_login' });
+});
+
+test('account mismatch and missing protocols fail rather than return partial configuration', () => {
+  const wrong = base(); wrong.proxies[0].password = 'other';
+  assert.throws(() => buildComplete(UUID, apiNodes(), wrong), { message: 'account_credential_mismatch' });
+  const nodes = apiNodes(); nodes[1].protocol = 'unknown';
+  assert.throws(() => buildComplete(UUID, nodes, base()), { message: 'unsupported_missing_node_protocol' });
+});
+
+test('group defaults prefer direct without introducing cycles', () => {
+  const original = base();
+  original['proxy-groups'].push({ name: '🎯 全球直连', type: 'select', proxies: ['normal', 'DIRECT'] });
+  for (const name of ['🐟 漏网之鱼', 'Ⓜ️ 微软服务', '🍎 苹果服务']) original['proxy-groups'].push({ name, type: 'select', proxies: ['normal'] });
+  const { config } = buildComplete(UUID, apiNodes(), original);
+  for (const group of config['proxy-groups'].slice(2)) assert.equal(group.proxies[0], '🎯 全球直连');
+  assert.equal(config['proxy-groups'][1].proxies[0], 'DIRECT');
+  original['proxy-groups'][1].proxies.push('🍎 苹果服务');
+  const fallback = buildComplete(UUID, apiNodes(), original);
+  assert.equal(fallback.config['proxy-groups'][2].proxies[0], 'DIRECT');
+});
+
+const fixtures = JSON.parse(readFileSync(new URL('./parity.json', import.meta.url), 'utf8'));
+for (const fixture of fixtures) {
+  test('Python conversion parity: ' + fixture.name, () => {
+    const { config, report } = buildComplete(fixture.uuid, fixture.nodes, fixture.official);
+    assert.deepEqual(config, fixture.expected);
+    assert.deepEqual(report, fixture.report);
+  });
+}
