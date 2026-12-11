@@ -33,7 +33,7 @@ test('live subscription adds missing nodes and preserves DNS, rules and official
   const worker = createWorker(fakeFetch(calls));
   const response = await worker.fetch(req(), env);
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v4-scan');
+  assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v5-passthrough');
   const value = parse(await response.text());
   assert.equal(value.proxies.length, 2);
   assert.deepEqual(value.proxies[0], base().proxies[0]);
@@ -503,3 +503,91 @@ test('TLS or certificate errors for public IP are not bypassed or retried', asyn
   assert.deepEqual(await response.json(), { error: 'upstream_network_or_tls_error_stage_subscription_download' });
   assert.equal(calls.length, 4);
 });
+
+function memoryEdgeCache() {
+  const store = new Map();
+  return {
+    store,
+    async match(request) {
+      const entry = store.get(request.url);
+      return entry ? entry.clone() : undefined;
+    },
+    async put(request, response) {
+      if ((response.headers.get('Cache-Control') || '').includes('public')) {
+        store.set(request.url, response.clone());
+      }
+    },
+  };
+}
+
+test('edge cache is enabled by default after auth, keeps probe live, isolates secrets and can be disabled with 0', async () => {
+  assert.equal(settings(env).cacheTtl, 180);
+  assert.equal(settings({ ...env, CACHE_TTL_SECONDS: '0' }).cacheTtl, 0);
+
+  const calls = [];
+  const cache = memoryEdgeCache();
+  const worker = createWorker(fakeFetch(calls), cache);
+
+  // Unauthorized requests must never read or populate edge cache.
+  assert.equal((await worker.fetch(req('/subscription.yaml', 'wrong-token-at-least-32-chars-000'), env)).status, 401);
+  assert.equal(cache.store.size, 0);
+  assert.equal(calls.length, 0);
+
+  // Default env (no CACHE_TTL_SECONDS override) populates cache while keeping external Cache-Control private.
+  const first = await worker.fetch(req(), env);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('X-Subscription-Source'), 'live');
+  assert.equal(first.headers.get('Cache-Control'), 'no-store, private');
+  assert.equal(first.headers.get('X-Experiment-Added-Nodes'), '1');
+  const firstText = await first.text();
+  assert.equal(calls.length, 4);
+  assert.equal(cache.store.size, 1);
+
+  // Synthetic cache key must never contain raw credentials or token.
+  const [cacheKeyUrl] = [...cache.store.keys()];
+  for (const secret of [env.SUBSCRIPTION_TOKEN, env.PROVIDER_EMAIL, env.PROVIDER_PASSWORD, 'SUB_SECRET']) {
+    assert.ok(!cacheKeyUrl.includes(secret));
+  }
+
+  // Second authorized request hits edge cache by default without contacting upstream.
+  const second = await worker.fetch(req(), env);
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('X-Subscription-Source'), 'edge-cache');
+  assert.equal(second.headers.get('Cache-Control'), 'no-store, private');
+  assert.equal(second.headers.get('X-Experiment-Added-Nodes'), '1');
+  assert.equal(await second.text(), firstText);
+  assert.equal(calls.length, 4);
+
+  // /probe always runs live even when default edge cache is active.
+  const probe = await worker.fetch(req('/probe', env.SUBSCRIPTION_TOKEN, 'POST'), env);
+  assert.equal(probe.status, 200);
+  assert.equal(calls.length, 8);
+
+  // Explicitly setting CACHE_TTL_SECONDS=0 bypasses edge cache.
+  const uncached = await worker.fetch(req(), { ...env, CACHE_TTL_SECONDS: '0' });
+  assert.equal(uncached.status, 200);
+  assert.equal(uncached.headers.get('X-Subscription-Source'), 'live');
+  assert.equal(calls.length, 12);
+
+  // Shortening CACHE_TTL_SECONDS must not keep serving a longer-lived old cache entry.
+  const shortenedTtl = await worker.fetch(req(), { ...env, CACHE_TTL_SECONDS: '1' });
+  assert.equal(shortenedTtl.status, 200);
+  assert.equal(shortenedTtl.headers.get('X-Subscription-Source'), 'live');
+  assert.equal(calls.length, 16);
+  assert.equal(cache.store.size, 2);
+  const shortenedHit = await worker.fetch(req(), { ...env, CACHE_TTL_SECONDS: '1' });
+  assert.equal(shortenedHit.headers.get('X-Subscription-Source'), 'edge-cache');
+  assert.equal(calls.length, 16);
+
+  // Changing account credentials isolates cache namespace.
+  const otherAccount = await worker.fetch(req(), { ...env, PROVIDER_EMAIL: 'OTHER_EMAIL' });
+  assert.equal(otherAccount.status, 200);
+  assert.equal(otherAccount.headers.get('X-Subscription-Source'), 'live');
+  assert.equal(cache.store.size, 3);
+});
+
+for (const badTtl of ['-1', '3601', '1.5', 'abc', '01']) {
+  test('invalid CACHE_TTL_SECONDS safely rejected: ' + badTtl, () => {
+    assert.throws(() => settings({ ...env, CACHE_TTL_SECONDS: badTtl }), { message: 'invalid_cache_ttl' });
+  });
+}

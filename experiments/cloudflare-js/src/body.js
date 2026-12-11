@@ -1,5 +1,7 @@
 import { fail } from './core.js';
 
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
 // Always bound actual streamed bytes. Decode only after the full body passes
 // the limit so split UTF-8 sequences keep strict, non-lossy decoding semantics.
 export async function readBoundedText(response, limit) {
@@ -25,6 +27,6 @@ export async function readBoundedText(response, limit) {
     let offset = 0;
     for (const chunk of chunks) { combined.set(chunk, offset); offset += chunk.byteLength; }
   }
-  try { return { text: new TextDecoder('utf-8', { fatal: true }).decode(combined), bytes: total }; }
+  try { return { text: UTF8_DECODER.decode(combined), bytes: total }; }
   catch { fail('upstream_invalid_encoding'); }
 }

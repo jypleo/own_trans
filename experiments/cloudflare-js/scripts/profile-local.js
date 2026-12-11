@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
+import { parse } from 'yaml';
 import { parseYaml, buildComplete, serialize } from '../src/core.js';
 
 const current = { parseYaml, buildComplete, serialize };
@@ -35,7 +36,11 @@ for (const style of ['plain', 'double-quoted', 'single-quoted']) {
   }
   const before = baseline ? measure(baseline) : undefined;
   const after = measure(current);
-  if (before) { assert.deepEqual(after.output, before.output); delete before.output; }
+  if (before) {
+    assert.deepEqual(mode === 'full' ? parse(after.output) : after.output,
+      mode === 'full' ? parse(before.output) : before.output);
+    delete before.output;
+  }
   delete after.output;
   console.log(JSON.stringify({ mode, style, input_bytes: Buffer.byteLength(raw), before, after,
     note: 'synthetic hot Node only; NOT Cloudflare billed CPU; no network' }));

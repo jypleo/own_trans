@@ -1,8 +1,9 @@
-import { isIP } from 'node:net';
 import { timingSafeEqual, createHash } from 'node:crypto';
 import { readBoundedText } from './body.js';
 import { diagnosticAsset } from './diagnostics-page.js';
-import { SafeError, fail, object, text, publicHostname, parseYaml, buildComplete, serialize } from './core.js';
+import {
+  ENGINE, SafeError, fail, object, text, parseIPv4, publicHostname, encodeUtf8, parseYaml, buildComplete, serialize,
+} from './core.js';
 
 const SECURITY = {
   'Cache-Control': 'no-store, private',
@@ -14,11 +15,17 @@ const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { ...SECURITY, 'Content-Type': 'application/json; charset=utf-8' },
 });
 
+const safeEqual = typeof crypto !== 'undefined' && typeof crypto.subtle?.timingSafeEqual === 'function'
+  ? (a, b) => crypto.subtle.timingSafeEqual(a, b)
+  : timingSafeEqual;
+const sha256 = value => createHash('sha256').update(value).digest();
+
 // Conservative globally routable IPv4 policy. URL() normalizes integer/hex
 // forms before this check, so alternate spellings cannot bypass blocked ranges.
 function publicIPv4(host) {
-  if (isIP(host) !== 4) return false;
-  const [a, b, c] = host.split('.').map(Number);
+  const ip = parseIPv4(host);
+  if (!ip) return false;
+  const [a, b, c] = ip;
   return !(a === 0 || a === 10 || a === 127 || a >= 224
     || (a === 100 && b >= 64 && b <= 127)
     || (a === 169 && b === 254)
@@ -28,7 +35,22 @@ function publicIPv4(host) {
     || (a === 203 && b === 0 && c === 113));
 }
 
+const isNormalizedIpLiteral = hostname =>
+  Boolean(parseIPv4(hostname)) || (hostname.startsWith('[') && hostname.endsWith(']'));
+
+let cachedSettingsEntry = null;
+
 export function settings(env) {
+  if (cachedSettingsEntry
+    && cachedSettingsEntry.token === env.SUBSCRIPTION_TOKEN
+    && cachedSettingsEntry.apiBase === env.PROVIDER_API_BASE
+    && cachedSettingsEntry.allowedHosts === env.SUBSCRIPTION_ALLOWED_HOSTS
+    && cachedSettingsEntry.allowedPorts === env.SUBSCRIPTION_ALLOWED_PORTS
+    && cachedSettingsEntry.timeoutRaw === env.UPSTREAM_TIMEOUT_SECONDS
+    && cachedSettingsEntry.uaRaw === env.PROVIDER_USER_AGENT
+    && cachedSettingsEntry.cacheTtlRaw === env.CACHE_TTL_SECONDS) {
+    return cachedSettingsEntry.config;
+  }
   const token = env.SUBSCRIPTION_TOKEN;
   if (typeof token !== 'string' || token.length < 32 || !/^[\x21-\x7e]+$/.test(token)) fail('invalid_subscription_token');
   if (typeof env.PROVIDER_API_BASE !== 'string' || /[\x00-\x20\x7f\\]/.test(env.PROVIDER_API_BASE)) fail('invalid_api_base');
@@ -45,12 +67,28 @@ export function settings(env) {
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 180) fail('invalid_upstream_timeout');
   const ua = env.PROVIDER_USER_AGENT ?? 'own-trans-js-experiment/0.1';
   if (!ua || ua.length > 256 || !/^[\x20-\x7e]+$/.test(ua)) fail('invalid_provider_user_agent');
-  return { token, api: api.origin, hosts, ports, timeout, ua };
+  const rawTtl = env.CACHE_TTL_SECONDS;
+  const ttlStr = rawTtl === undefined || rawTtl === null ? '' : String(rawTtl).trim();
+  const cacheTtl = ttlStr === '' ? 180 : Number(ttlStr);
+  if ((ttlStr !== '' && !/^(?:0|[1-9][0-9]{0,3})$/.test(ttlStr)) || !Number.isInteger(cacheTtl) || cacheTtl < 0 || cacheTtl > 3600) {
+    fail('invalid_cache_ttl');
+  }
+  const config = { token, tokenHash: sha256(token), api: api.origin, hosts, ports, timeout, ua, cacheTtl };
+  cachedSettingsEntry = {
+    token: env.SUBSCRIPTION_TOKEN,
+    apiBase: env.PROVIDER_API_BASE,
+    allowedHosts: env.SUBSCRIPTION_ALLOWED_HOSTS,
+    allowedPorts: env.SUBSCRIPTION_ALLOWED_PORTS,
+    timeoutRaw: env.UPSTREAM_TIMEOUT_SECONDS,
+    uaRaw: env.PROVIDER_USER_AGENT,
+    cacheTtlRaw: env.CACHE_TTL_SECONDS,
+    config,
+  };
+  return config;
 }
 
-export function authorized(request, config, queryAllowed) {
-  const url = new URL(request.url);
-  const tokens = url.searchParams.getAll('token');
+export function authorized(request, config, queryAllowed, parsedUrl = new URL(request.url)) {
+  const tokens = parsedUrl.searchParams.getAll('token');
   const header = request.headers.get('Authorization');
   if (tokens.length > 1 || (tokens.length && (!queryAllowed || header))) return false;
   let candidate = tokens[0] ?? '';
@@ -59,8 +97,35 @@ export function authorized(request, config, queryAllowed) {
     candidate = header.slice(7);
   }
   if (!candidate || candidate.length > 4096) return false;
-  const hash = value => createHash('sha256').update(value).digest();
-  return timingSafeEqual(hash(candidate), hash(config.token));
+  const expected = config.tokenHash ?? sha256(config.token);
+  return safeEqual(sha256(candidate), expected);
+}
+
+let cachedEdgeKeyEntry = null;
+
+// Private synthetic cache key derived from secret, provider & TTL fingerprint; never embeds raw secrets.
+function buildEdgeCacheRequest(env, config) {
+  const email = String(env.PROVIDER_EMAIL ?? '');
+  const password = String(env.PROVIDER_PASSWORD ?? '');
+  if (!cachedEdgeKeyEntry || cachedEdgeKeyEntry.config !== config
+    || cachedEdgeKeyEntry.email !== email || cachedEdgeKeyEntry.password !== password) {
+    const fingerprint = createHash('sha256')
+      .update(ENGINE)
+      .update('\0').update(config.token)
+      .update('\0').update(config.api)
+      .update('\0').update(email)
+      .update('\0').update(password)
+      .update('\0').update(config.hosts.join(','))
+      .update('\0').update(config.ports.join(','))
+      .update('\0').update(config.ua)
+      .update('\0').update(String(config.cacheTtl))
+      .digest('hex');
+    cachedEdgeKeyEntry = {
+      config, email, password,
+      url: 'https://cache.own-trans.internal/v1/subscription/' + fingerprint,
+    };
+  }
+  return new Request(cachedEdgeKeyEntry.url, { method: 'GET' });
 }
 
 export function subscriptionUrl(value, config, onTarget = () => {}, onRejectedHost = () => {}) {
@@ -72,12 +137,12 @@ export function subscriptionUrl(value, config, onTarget = () => {}, onRejectedHo
   if (value.includes('\\')) fail('invalid_subscription_url_backslash');
   let url;
   try { url = new URL(value, config.api + '/'); } catch { fail('invalid_subscription_url_parse_failed'); }
-  if (!['http:', 'https:'].includes(url.protocol)) fail('invalid_subscription_url_scheme_not_supported');
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') fail('invalid_subscription_url_scheme_not_supported');
   if (url.username || url.password) fail('invalid_subscription_url_credentials_not_allowed');
   if (url.hash) fail('invalid_subscription_url_fragment_not_allowed');
   if ((!publicHostname(url.hostname) && !publicIPv4(url.hostname)) || /(?:^|\.)(?:home\.arpa|onion)$/i.test(url.hostname)) {
     const hostname = url.hostname.toLowerCase();
-    const ip = isIP(hostname.replace(/^\[|\]$/g, ''));
+    const ip = isNormalizedIpLiteral(hostname);
     const reserved = /(?:^|\.)(?:localhost|local|internal|invalid|test|home\.arpa|onion)\.?$/i.test(hostname);
     onRejectedHost({ reason: ip ? 'ip_literal' : reserved ? 'local_or_reserved_suffix' : 'hostname_syntax',
       ...(/^[a-z0-9_.:\[\]-]{1,253}$/.test(hostname) ? { hostname } : {}) });
@@ -93,12 +158,11 @@ export function subscriptionUrl(value, config, onTarget = () => {}, onRejectedHo
   return url.href;
 }
 
-
 export async function generate(env, config, fetcher = fetch, mode = 'full') {
   text(env.PROVIDER_EMAIL); text(env.PROVIDER_PASSWORD);
   const stages = {}, timings = {}, upstreamBytes = {}, completed = [];
   let activeStage = 'login', inputBytes = 0, outputBytes = 0, report, subscriptionTarget, parsePath, rejectedHost;
-  const snapshot = () => ({ engine: 'event-yaml-v4-scan', mode, active_stage: activeStage,
+  const snapshot = () => ({ engine: ENGINE, mode, active_stage: activeStage,
     completed_stages: [...completed], stages: { ...stages }, timings: { ...timings },
     upstream_bytes: { ...upstreamBytes }, input_bytes: inputBytes, output_bytes: outputBytes,
     ...(report ? { report } : {}),
@@ -179,10 +243,11 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
     activeStage = 'yaml_serialize';
     start = performance.now();
     const yaml = serialize(full);
+    const yamlBytes = encodeUtf8(yaml);
     timings.yaml_serialize_wall_ms = performance.now() - start;
-    outputBytes = Buffer.byteLength(yaml);
+    outputBytes = yamlBytes.byteLength;
     completed.push('yaml_serialize');
-    return { yaml, diagnostics: snapshot() };
+    return { yaml, yamlBytes, diagnostics: snapshot() };
   } catch (error) {
     // Only explicitly safe failures receive bounded, metadata-only diagnostics.
     if (error instanceof SafeError) error.diagnostics = snapshot();
@@ -190,28 +255,75 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
   }
 }
 
-export function createWorker(fetcher = fetch) {
+export function createWorker(fetcher = fetch, cacheOverride) {
   return {
-    async fetch(request, env) {
+    async fetch(request, env, ctx) {
       const url = new URL(request.url);
       const asset = diagnosticAsset(url.pathname, request.method);
       if (asset) return asset;
       if (url.pathname === '/healthz' && request.method === 'GET') return json({ status: 'ok', experimental: true });
-      if (!['/probe', '/subscription.yaml'].includes(url.pathname)) return json({ error: 'not_found' }, 404);
+      if (url.pathname !== '/probe' && url.pathname !== '/subscription.yaml') return json({ error: 'not_found' }, 404);
       if ((url.pathname === '/probe' && request.method !== 'POST') || (url.pathname === '/subscription.yaml' && request.method !== 'GET')) return json({ error: 'method_not_allowed' }, 405);
       try {
         const config = settings(env);
-        if (!authorized(request, config, url.pathname === '/subscription.yaml')) return json({ error: 'unauthorized' }, 401);
+        const isSubscription = url.pathname === '/subscription.yaml';
+        if (!authorized(request, config, isSubscription, url)) return json({ error: 'unauthorized' }, 401);
         const modes = url.searchParams.getAll('mode');
-        if (url.pathname === '/probe' && (modes.length > 1 || (modes.length && !['download', 'parse', 'merge', 'full'].includes(modes[0])))) {
+        if (!isSubscription && (modes.length > 1 || (modes.length && !['download', 'parse', 'merge', 'full'].includes(modes[0])))) {
           return json({ error: 'invalid_diagnostic_mode' }, 400);
         }
-        // Every authorized invocation requests fresh upstream data; no KV, cron or stale fallback.
-        const result = await generate(env, config, fetcher, url.pathname === '/probe' ? (modes[0] ?? 'full') : 'full');
-        if (url.pathname === '/probe') return json({ ok: true, ...result.diagnostics });
-        return new Response(result.yaml, { headers: { ...SECURITY, 'Content-Type': 'application/yaml; charset=utf-8',
-          'Content-Disposition': 'inline; filename="subscription.yaml"', 'X-Subscription-Source': 'live',
-          'X-Experiment-Engine': 'event-yaml-v4-scan', 'X-Experiment-Added-Nodes': String(result.diagnostics.report.added) } });
+
+        // Optional short-lived PoP edge cache (opt-in via CACHE_TTL_SECONDS > 0).
+        // Checked strictly AFTER token authentication; /probe always runs live.
+        const edgeCache = cacheOverride !== undefined ? cacheOverride : (globalThis.caches?.default ?? null);
+        let cacheReq = null;
+        if (isSubscription && config.cacheTtl > 0 && edgeCache) {
+          cacheReq = buildEdgeCacheRequest(env, config);
+          try {
+            const hit = await edgeCache.match(cacheReq);
+            if (hit) {
+              return new Response(hit.body, {
+                headers: {
+                  ...SECURITY,
+                  'Content-Type': 'application/yaml; charset=utf-8',
+                  'Content-Disposition': 'inline; filename="subscription.yaml"',
+                  'X-Subscription-Source': 'edge-cache',
+                  'X-Experiment-Engine': ENGINE,
+                  ...(hit.headers.get('X-Experiment-Added-Nodes')
+                    ? { 'X-Experiment-Added-Nodes': hit.headers.get('X-Experiment-Added-Nodes') } : {}),
+                },
+              });
+            }
+          } catch { /* cache errors fall back transparently to live generation */ }
+        }
+
+        const result = await generate(env, config, fetcher, isSubscription ? 'full' : (modes[0] ?? 'full'));
+        if (!isSubscription) return json({ ok: true, ...result.diagnostics });
+
+        const addedHeader = String(result.diagnostics.report.added);
+        if (cacheReq && edgeCache) {
+          const cacheable = new Response(result.yamlBytes, {
+            headers: {
+              'Content-Type': 'application/yaml; charset=utf-8',
+              'Cache-Control': `public, max-age=${config.cacheTtl}`,
+              'X-Experiment-Added-Nodes': addedHeader,
+            },
+          });
+          const putTask = edgeCache.put(cacheReq, cacheable).catch(() => {});
+          if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(putTask);
+          else await putTask;
+        }
+
+        return new Response(result.yamlBytes, {
+          headers: {
+            ...SECURITY,
+            'Content-Type': 'application/yaml; charset=utf-8',
+            'Content-Disposition': 'inline; filename="subscription.yaml"',
+            'X-Subscription-Source': 'live',
+            'X-Experiment-Engine': ENGINE,
+            'X-Experiment-Added-Nodes': addedHeader,
+          },
+        });
       } catch (error) {
         // Never log exception messages, URLs, headers, credentials or YAML.
         return json({ error: error instanceof SafeError ? error.message : 'internal_error',

@@ -7,3 +7,5 @@ SUBSCRIPTION_ALLOWED_HOSTS=
 SUBSCRIPTION_ALLOWED_PORTS=
 SUBSCRIPTION_TOKEN=replace-with-at-least-32-random-ascii-characters
 PROVIDER_USER_AGENT=own-trans-js-experiment/0.1
+# Short-lived PoP edge cache TTL in seconds (0-3600); defaults to 180, set 0 to disable.
+CACHE_TTL_SECONDS=180

@@ -2,8 +2,8 @@
 
 目标只有一个：验证 **Cloudflare 出口 → 实时登录 → 官方订阅/API 节点补全 → 返回全量配置** 能否在免费 Workers 上运行。
 
-- 每次授权请求都实时访问上游，不用 GitHub Actions 生成配置、不用 Cron、不用 KV、没有缓存兜底。
-- `/subscription.yaml` 返回完整配置；`POST /probe` 执行同样的全过程，但仅返回脱敏计数和分阶段耗时。
+- 实时访问上游生成完整配置（不用 GitHub Actions、不用 Cron、不用 KV），并**默认开启 180 秒 `caches.default` 短时边缘缓存**（可通过 `CACHE_TTL_SECONDS=0` 关闭）。
+- `/subscription.yaml` 返回完整配置（缓存命中时响应头 `X-Subscription-Source: edge-cache`）；`POST /probe` 始终执行实时四阶段全过程（不走缓存），仅返回脱敏计数和分阶段耗时。
 - 补全逻辑移植自 Python：AnyTLS、Trojan、AES SS2022（含父节点）、标准 TLS/Reality、同名节点账户凭据核对。未知缺失协议会明确失败，绝不静默少节点。
 - 保留官方 DNS/规则/节点/其他设置；「漏网之鱼」「微软服务」「苹果服务」默认全球直连。
 - **实验暂不包含额外 VLESS/Hysteria2 分享链接文件、额外规则编辑、管理页面、缓存、自动部署。** 官方订阅里已有的 VLESS/Hysteria2 等节点原样保留。验证可行后再移植这些功能。
@@ -53,6 +53,7 @@ npx wrangler secret put PROVIDER_USER_AGENT
 | `SUBSCRIPTION_ALLOWED_HOSTS` | 可选严格模式：逗号分隔，不带协议、路径或端口；不填或空白时自动使用官方接口返回的公网域名格式地址 |
 | `SUBSCRIPTION_TOKEN` | 建议另生成一个独立随机 Token，至少 32 位可打印 ASCII 字符；它不是登录授权或供应商订阅令牌 |
 | `PROVIDER_USER_AGENT` | 使用 Docker 中已验证可用的值；若省略，默认实验标识可能被供应商拒绝 |
+| `CACHE_TTL_SECONDS` | 短时边缘缓存有效期（`0`–`3600` 秒）：**默认开启，为 `180` 秒（3 分钟）**，利用 `caches.default` 缓存最终生成的 YAML（仅鉴权后读取，`/probe` 始终实时；设为 `0` 可关闭缓存） |
 
 可以在 Cloudflare 网页的 Worker → Settings → Variables and Secrets 页面设置，类型选 **Secret**，不是普通明文变量。
 
@@ -230,3 +231,25 @@ node --cpu-prof --cpu-prof-dir=/tmp scripts/profile-local.js parse
 ```
 
 `PERF_BASELINE_MODULE` 可指向上一版 `core.js` 的本地 ES module 快照用于 A/B；该快照需要能解析项目依赖。未指定时仅测当前实现，不伪造历史对照。完整 `npm run bench` 仍保留原始 YAML 库及 v2 严格解析对照；新增工具无需部署、不请求供应商、不保存账号或配置。部署后只需确认 engine 版本与路径，再按同一模式/相近输入大小核对线上 CPU；不要直接相减不同样本的分位数。
+
+## 10. 第四轮 CPU 优化与默认短时边缘缓存
+
+新引擎 `event-yaml-v5-passthrough`，进一步压低单次实时生成的计算与冷启动 CPU，并**默认开启 180 秒短时 `caches.default` 边缘缓存**。
+
+- **零分配游标规则扫描与原文直通**：`trailingRules` 改用纯 `charCodeAt` 游标原地扫描（消除 `.slice().split('\n')` 数组分配、正则回溯与逐行 `JSON.parse`），并通过惰性物化属性保留已校验的 `rules:` 原文切片。在未读取或篡改 `config.rules` 的线上主路径中，`serialize` 仅序列化头部节点/分组并直接拼接已校验的 `rules:` 原文；若外部代码读取或修改 `config.rules`，自动物化为标准数组并降级到快速双引号输出，杜绝原地变异风险。
+- **定向浅拷贝与单次校验**：`buildComplete` 用属性描述符定向浅拷贝替代整树 `structuredClone`（避免深拷贝数千条只读规则），消除 `directDefaults` 后的第二次冗余 `validateConfig` 遍历。
+- **编码与兼容层减负**：复用模块级 `TextDecoder` / `TextEncoder` 单例，基于字符长度快速短路 UTF-8 字节上限检查；输出端仅编码一次 `Uint8Array` 同时用于字节统计与二进制 `Response` 返回；使用纯 JS 点分 IPv4 解析替代 `node:net`，缓存已校验的 `settings(env)` 与 Token SHA-256 摘要，并开启 Wrangler `minify: true`（打包体积从约 175 KiB 降至约 101 KiB / gzip 33.8 KiB，降低冷启动解析开销）。
+- **默认开启短时 `caches.default` 边缘缓存**：环境变量 `CACHE_TTL_SECONDS`（整数 `0`–`3600`）在代码与 `wrangler.jsonc` 中均**默认设为 `180`（3 分钟）**；如需纯实时无缓存模式可显式设为 `0`。开启期间：
+  - 仅在 `authorized()` 鉴权通过后，使用账户与配置指纹的 SHA-256 构造私有虚拟 Key 查询当前 Cloudflare 边缘机房的 `caches.default`（Key 中不含明文 Token、密码或订阅 URL）；
+  - 命中时跳过上游请求与 YAML 解析/序列化，直接返回缓存的完整 YAML（响应头 `X-Subscription-Source: edge-cache`，对外仍保持 `Cache-Control: no-store, private`）；
+  - `POST /probe` 诊断接口始终实时请求上游，不受边缘缓存影响。
+
+约 192–199 KB、3,501 条合成规则，本地热运行 1,000 次完整流水线（`npm run profile:local -- full`）对比上一版 `v4`：
+
+| 规则写法 | v4 完整处理 CPU 均值 | v5 完整处理 CPU 均值 |
+| --- | ---: | ---: |
+| 普通单行 | 2.394 ms | 0.886 ms |
+| 双引号 | 2.545 ms | 0.883 ms |
+| 单引号 | 2.222 ms | 0.902 ms |
+
+`npm run bench` 3,501 条规则本地 CPU 中位数从约 2.16 ms 降至 0.79 ms（其中 `merge` 0.21 → 0.02 ms，`serialize` 1.15 → 0.25 ms）。以上仍为本机 Node 合成热基准，不代表 Cloudflare 计费 CPU。

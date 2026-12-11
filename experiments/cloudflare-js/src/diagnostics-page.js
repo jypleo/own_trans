@@ -55,7 +55,7 @@ export const CLIENT_JS = String.raw`(function diagnosticClient() {
   function safeDetails(value) {
     if (!value || typeof value !== 'object') return undefined;
     const out = { timing_note: '墙钟耗时，不是 Cloudflare CPU 时间；计算阶段可能显示 0 ms。' };
-    if (value.engine === 'event-yaml-v4-scan') out.engine = value.engine;
+    if (['event-yaml-v5-passthrough', 'event-yaml-v4-scan'].includes(value.engine)) out.engine = value.engine;
     if (['trailing-rules', 'strict'].includes(value.yaml_parse_path)) out.yaml_parse_path = value.yaml_parse_path;
     if (stages.includes(value.active_stage)) out.active_stage = value.active_stage;
     out.completed_stages = Array.isArray(value.completed_stages) ? value.completed_stages.filter(s => stages.includes(s)).slice(0, 8) : [];

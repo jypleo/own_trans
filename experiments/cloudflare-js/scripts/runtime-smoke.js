@@ -24,7 +24,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
   compatibilityDate: '2026-12-11',
   compatibilityFlags: ['nodejs_compat'],
   bindings: { PROVIDER_EMAIL: 'synthetic', PROVIDER_PASSWORD: 'synthetic', PROVIDER_API_BASE: 'https://api.provider.example',
-    SUBSCRIPTION_TOKEN: token },
+    SUBSCRIPTION_TOKEN: token, CACHE_TTL_SECONDS: '0' },
   outboundService: async request => {
     calls++;
     const url = new URL(request.url);
@@ -47,7 +47,7 @@ try {
     fixture = entry;
     const response = await mf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
     assert.equal(response.status, 200, await response.clone().text());
-    assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v4-scan');
+    assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v5-passthrough');
     assert.deepEqual(parse(await response.text()), fixture.expected);
     console.log('workerd parity OK:', entry.name);
   }
@@ -97,5 +97,67 @@ try {
   assert.deepEqual(partial.diagnostics.rejected_subscription_host, { reason: 'ip_literal', hostname: '127.0.0.1' });
   assert.ok(!JSON.stringify(partial).includes('SUB_SECRET'));
   console.log('workerd redacted URL diagnosis OK');
-  console.log('workerd live-route smoke passed; zero external upstream requests');
 } finally { await mf.dispose(); }
+
+// Verify default-enabled short-lived edge cache (caches.default, default 180s) inside real workerd runtime.
+let cachedCalls = 0;
+const cachedMf = new Miniflare(convertV4MiniflareOptions({
+  modules: true,
+  scriptPath: fileURLToPath(new URL('../dist/worker.js', import.meta.url)),
+  compatibilityDate: '2026-12-11',
+  compatibilityFlags: ['nodejs_compat'],
+  bindings: {
+    PROVIDER_EMAIL: 'synthetic', PROVIDER_PASSWORD: 'synthetic', PROVIDER_API_BASE: 'https://api.provider.example',
+    SUBSCRIPTION_TOKEN: token,
+  },
+  outboundService: async request => {
+    cachedCalls++;
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/login')) return Response.json({ data: { auth_data: 'Bearer SYNTHETIC_AUTH' } });
+    if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixtures[0].uuid, subscribe_url: 'https://93.184.216.34:8443/sub?token=synthetic' } });
+    if (url.pathname.endsWith('/fetch')) return Response.json({ data: fixtures[0].nodes });
+    return new Response(stringify(fixtures[0].official));
+  },
+}));
+try {
+  assert.equal((await cachedMf.dispatchFetch('https://worker.example/subscription.yaml')).status, 401);
+  assert.equal(cachedCalls, 0);
+  const miss = await cachedMf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(miss.status, 200);
+  assert.equal(miss.headers.get('X-Subscription-Source'), 'live');
+  assert.equal(miss.headers.get('Cache-Control'), 'no-store, private');
+  const firstYaml = await miss.text();
+  assert.equal(cachedCalls, 4);
+  const hit = await cachedMf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(hit.status, 200);
+  assert.equal(hit.headers.get('X-Subscription-Source'), 'edge-cache');
+  assert.equal(hit.headers.get('Cache-Control'), 'no-store, private');
+  assert.equal(await hit.text(), firstYaml);
+  assert.equal(cachedCalls, 4);
+
+  // Lowering CACHE_TTL_SECONDS invalidates the previous longer-TTL cache entry in workerd.
+  await cachedMf.setOptions(convertV4MiniflareOptions({
+    modules: true,
+    scriptPath: fileURLToPath(new URL('../dist/worker.js', import.meta.url)),
+    compatibilityDate: '2026-12-11',
+    compatibilityFlags: ['nodejs_compat'],
+    bindings: {
+      PROVIDER_EMAIL: 'synthetic', PROVIDER_PASSWORD: 'synthetic', PROVIDER_API_BASE: 'https://api.provider.example',
+      SUBSCRIPTION_TOKEN: token, CACHE_TTL_SECONDS: '1',
+    },
+    outboundService: async request => {
+      cachedCalls++;
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/login')) return Response.json({ data: { auth_data: 'Bearer SYNTHETIC_AUTH' } });
+      if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixtures[0].uuid, subscribe_url: 'https://93.184.216.34:8443/sub?token=synthetic' } });
+      if (url.pathname.endsWith('/fetch')) return Response.json({ data: fixtures[0].nodes });
+      return new Response(stringify(fixtures[0].official));
+    },
+  }));
+  const shortened = await cachedMf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(shortened.status, 200);
+  assert.equal(shortened.headers.get('X-Subscription-Source'), 'live');
+  assert.equal(cachedCalls, 8);
+  console.log('workerd caches.default short-lived edge cache & TTL fingerprint OK');
+  console.log('workerd live-route smoke passed; zero external upstream requests');
+} finally { await cachedMf.dispose(); }

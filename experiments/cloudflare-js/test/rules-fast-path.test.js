@@ -90,3 +90,56 @@ test('10,000 deterministic scalar mutations agree with the strict parser', () =>
     assert.deepEqual(outcome(parseYaml), outcome(parseYamlStrict), JSON.stringify(value));
   }
 });
+
+test('untouched trailing rules pass through verbatim and invalidate safely on mutation', async () => {
+  const { serialize } = await import('../src/core.js');
+  const raw = prefix + "rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n  - 'MATCH,DIRECT'\n";
+  const untouched = parseYaml(raw);
+  const passthroughOut = serialize(untouched);
+  assert.ok(passthroughOut.endsWith("rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n  - 'MATCH,DIRECT'\n"));
+  assert.deepEqual(parse(passthroughOut), parse(raw));
+
+  const mutatedInPlace = parseYaml(raw);
+  mutatedInPlace.rules.push('DOMAIN,added.example,DIRECT');
+  const mutatedOut = serialize(mutatedInPlace);
+  assert.deepEqual(parse(mutatedOut).rules, [
+    'DOMAIN-SUFFIX,example.com,DIRECT', 'MATCH,DIRECT', 'DOMAIN,added.example,DIRECT',
+  ]);
+
+  const reassigned = parseYaml(raw);
+  reassigned.rules = ['MATCH,REJECT'];
+  assert.deepEqual(parse(serialize(reassigned)).rules, ['MATCH,REJECT']);
+
+  const redefined = parseYaml(raw);
+  Object.defineProperty(redefined, 'rules', {
+    value: ['DOMAIN,redefined.example,DIRECT'], writable: true, enumerable: true, configurable: true,
+  });
+  assert.deepEqual(parse(serialize(redefined)).rules, ['DOMAIN,redefined.example,DIRECT']);
+
+  const deleted = parseYaml(raw);
+  delete deleted.rules;
+  assert.equal(parse(serialize(deleted)).rules, undefined);
+  const { validateConfig } = await import('../src/core.js');
+  const validDeleted = parseYaml('proxies:\n  - {name: n, type: trojan, server: s.example, port: 443}\nproxy-groups:\n  - {name: g, type: select, proxies: [n]}\nrules:\n  - MATCH,g\n');
+  delete validDeleted.rules;
+  assert.throws(() => validateConfig(validDeleted), { message: 'invalid_config_structure' });
+});
+
+test('lone UTF-16 surrogates survive YAML serialize and UTF-8 encoding without U+FFFD replacement', async () => {
+  const { serialize, encodeUtf8 } = await import('../src/core.js');
+  // Escaped lone surrogates in YAML double-quoted rules must round-trip intact through UTF-8 bytes.
+  const rawEscaped = prefix + 'rules:\n  - "MATCH,\\ud800"\n  - "DOMAIN,a.example,\\udfff"\n  - "MATCH,🚀"\n';
+  const parsed = parseYaml(rawEscaped);
+  assert.deepEqual(parsed, parseYamlStrict(rawEscaped));
+  const utf8Text = new TextDecoder().decode(encodeUtf8(serialize(parsed)));
+  assert.ok(!utf8Text.includes('\ufffd'));
+  const roundTripped = parseYaml(utf8Text);
+  assert.equal(roundTripped.rules[0].charCodeAt(6), 0xd800);
+  assert.equal(roundTripped.rules[1].charCodeAt(17), 0xdfff);
+  assert.equal(roundTripped.rules[2], 'MATCH,🚀');
+
+  // Unquoted bare lone surrogate must match strict parser rejection.
+  const rawBarePlain = prefix + 'rules:\n  - MATCH,\ud800\n';
+  assert.throws(() => parseYamlStrict(rawBarePlain), SafeError);
+  assert.throws(() => parseYaml(rawBarePlain), SafeError);
+});

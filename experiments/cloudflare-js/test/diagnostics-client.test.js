@@ -130,11 +130,11 @@ test('rejected host metadata is safely copied without raw URL or unknown fields'
 });
 
 test('client retains the new engine and parser path without arbitrary metadata', async () => {
-  const h = harness(() => Response.json({ ok: true, engine: 'event-yaml-v4-scan', yaml_parse_path: 'trailing-rules', secret: 'SECRET' }));
+  const h = harness(() => Response.json({ ok: true, engine: 'event-yaml-v5-passthrough', yaml_parse_path: 'trailing-rules', secret: 'SECRET' }));
   h.els.token.value = 'TOKEN_SECRET';
   await h.els.run.click();
   const value = h.report().results[0].diagnostics;
-  assert.equal(value.engine, 'event-yaml-v4-scan');
+  assert.equal(value.engine, 'event-yaml-v5-passthrough');
   assert.equal(value.yaml_parse_path, 'trailing-rules');
   assert.equal(value.secret, undefined);
 });
