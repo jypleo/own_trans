@@ -33,7 +33,7 @@ test('live subscription adds missing nodes and preserves DNS, rules and official
   const worker = createWorker(fakeFetch(calls));
   const response = await worker.fetch(req(), env);
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v3-rules');
+  assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v4-scan');
   const value = parse(await response.text());
   assert.equal(value.proxies.length, 2);
   assert.deepEqual(value.proxies[0], base().proxies[0]);

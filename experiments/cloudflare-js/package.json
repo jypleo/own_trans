@@ -9,6 +9,8 @@
   "scripts": {
     "test": "node --test",
     "bench": "node scripts/bench.js",
+    "bench:body": "node scripts/bench-body.js",
+    "profile:local": "node scripts/profile-local.js",
     "dev": "wrangler dev",
     "build": "wrangler deploy --dry-run --outdir dist",
     "deploy": "wrangler deploy",

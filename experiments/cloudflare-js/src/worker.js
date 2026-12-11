@@ -1,5 +1,6 @@
 import { isIP } from 'node:net';
 import { timingSafeEqual, createHash } from 'node:crypto';
+import { readBoundedText } from './body.js';
 import { diagnosticAsset } from './diagnostics-page.js';
 import { SafeError, fail, object, text, publicHostname, parseYaml, buildComplete, serialize } from './core.js';
 
@@ -92,33 +93,12 @@ export function subscriptionUrl(value, config, onTarget = () => {}, onRejectedHo
   return url.href;
 }
 
-async function boundedBody(response, limit) {
-  const size = response.headers.get('Content-Length');
-  if (size && Number(size) > limit) { await response.body?.cancel(); fail('upstream_response_too_large'); }
-  if (!response.body) return '';
-  const reader = response.body.getReader();
-  const chunks = []; let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > limit) { await reader.cancel(); fail('upstream_response_too_large'); }
-      chunks.push(value);
-    }
-  } finally { reader.releaseLock(); }
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) { combined.set(chunk, offset); offset += chunk.byteLength; }
-  try { return new TextDecoder('utf-8', { fatal: true }).decode(combined); }
-  catch { fail('upstream_invalid_encoding'); }
-}
 
 export async function generate(env, config, fetcher = fetch, mode = 'full') {
   text(env.PROVIDER_EMAIL); text(env.PROVIDER_PASSWORD);
   const stages = {}, timings = {}, upstreamBytes = {}, completed = [];
   let activeStage = 'login', inputBytes = 0, outputBytes = 0, report, subscriptionTarget, parsePath, rejectedHost;
-  const snapshot = () => ({ engine: 'event-yaml-v3-rules', mode, active_stage: activeStage,
+  const snapshot = () => ({ engine: 'event-yaml-v4-scan', mode, active_stage: activeStage,
     completed_stages: [...completed], stages: { ...stages }, timings: { ...timings },
     upstream_bytes: { ...upstreamBytes }, input_bytes: inputBytes, output_bytes: outputBytes,
     ...(report ? { report } : {}),
@@ -151,9 +131,10 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
         fail(`upstream_http_${response.status}`);
       }
       const bodyStart = performance.now();
-      const raw = await boundedBody(response, subscription ? 512 * 1024 : 2 * 1024 * 1024);
+      const decoded = await readBoundedText(response, subscription ? 512 * 1024 : 2 * 1024 * 1024);
+      const raw = decoded.text;
       timings[stage + '_body_wall_ms'] = performance.now() - bodyStart;
-      upstreamBytes[stage] = Buffer.byteLength(raw);
+      upstreamBytes[stage] = decoded.bytes;
       if (subscription) { completed.push(stage); return raw; }
       const jsonStart = performance.now();
       let value;
@@ -180,7 +161,7 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
       rejected => { rejectedHost = rejected; });
     completed.push('subscription_url_validation');
     const raw = await read('subscription_download', downloadUrl, { subscription: true });
-    inputBytes = Buffer.byteLength(raw);
+    inputBytes = upstreamBytes.subscription_download;
     if (mode === 'download') return { diagnostics: snapshot() };
     activeStage = 'yaml_parse';
     let start = performance.now();
@@ -230,7 +211,7 @@ export function createWorker(fetcher = fetch) {
         if (url.pathname === '/probe') return json({ ok: true, ...result.diagnostics });
         return new Response(result.yaml, { headers: { ...SECURITY, 'Content-Type': 'application/yaml; charset=utf-8',
           'Content-Disposition': 'inline; filename="subscription.yaml"', 'X-Subscription-Source': 'live',
-          'X-Experiment-Engine': 'event-yaml-v3-rules', 'X-Experiment-Added-Nodes': String(result.diagnostics.report.added) } });
+          'X-Experiment-Engine': 'event-yaml-v4-scan', 'X-Experiment-Added-Nodes': String(result.diagnostics.report.added) } });
       } catch (error) {
         // Never log exception messages, URLs, headers, credentials or YAML.
         return json({ error: error instanceof SafeError ? error.message : 'internal_error',

@@ -11,7 +11,11 @@ const large = structuredClone(fixtures[0]);
 large.name = '2001-rules';
 large.official.rules = [...Array.from({ length: 2000 }, (_, i) => `DOMAIN-SUFFIX,site-${i}.example,DIRECT`), 'MATCH,DIRECT'];
 large.expected.rules = large.official.rules;
-const workloads = [...fixtures, large];
+const realistic = structuredClone(large);
+realistic.name = '3501-rules-near-192kb';
+realistic.official.rules = [...Array.from({ length: 3500 }, (_, i) => `DOMAIN-SUFFIX,site-${i}.example,🚀 节点选择`), 'MATCH,DIRECT'];
+realistic.expected.rules = realistic.official.rules;
+const workloads = [...fixtures, large, realistic];
 let fixture = fixtures[0], calls = 0, invalidSubscription = false;
 const token = 'synthetic-token-at-least-32-characters';
 const mf = new Miniflare(convertV4MiniflareOptions({
@@ -43,7 +47,7 @@ try {
     fixture = entry;
     const response = await mf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
     assert.equal(response.status, 200, await response.clone().text());
-    assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v3-rules');
+    assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v4-scan');
     assert.deepEqual(parse(await response.text()), fixture.expected);
     console.log('workerd parity OK:', entry.name);
   }

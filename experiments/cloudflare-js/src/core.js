@@ -35,28 +35,42 @@ function trailingRules(raw) {
   const offset = raw.startsWith('rules:\n') ? 0 : raw.lastIndexOf('\nrules:\n') + 1;
   if (offset === 0 && !raw.startsWith('rules:\n')) return null;
   const rules = [];
-  let indent;
+  let prefix;
   for (const line of raw.slice(offset + 7).split('\n')) {
-    if (/^ *$/.test(line)) continue;
-    const match = /^( *)- (.+)$/.exec(line);
-    if (!match) return null;
-    if (indent === undefined) indent = match[1];
-    if (indent !== match[1]) return null;
-    const scalar = match[2].replace(/ +$/, '');
-    if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(scalar)) return null;
-    if (scalar.startsWith('"')) {
-      try {
-        const value = JSON.parse(scalar);
-        if (typeof value !== 'string') return null;
-        rules.push(value);
-      } catch { return null; }
-    } else if (/^'(?:[^']|'')*'$/.test(scalar)) {
-      rules.push(scalar.slice(1, -1).replace(/''/g, "'"));
-    } else {
-      // Only unambiguous plain, one-line Clash rules, not arbitrary YAML.
+    if (!line) continue;
+    if (prefix === undefined) {
+      let width = 0;
+      while (line.charCodeAt(width) === 32) width++;
+      if (width === line.length) continue;
+      prefix = line.slice(0, width) + '- ';
+    }
+    if (!line.startsWith(prefix)) {
+      if (/^ *$/.test(line)) continue;
+      return null;
+    }
+    let scalar = line.slice(prefix.length);
+    if (scalar.endsWith(' ')) scalar = scalar.replace(/ +$/, '');
+    const first = scalar.charCodeAt(0);
+    if (first >= 65 && first <= 90) {
+      // Merge safety scans; no match arrays and no quoted-scalar work for the
+      // common plain rule case. Preserve the complete parser on ambiguity.
       if (!/^[A-Z][A-Z0-9-]*,/.test(scalar)
-        || /[\[\]{}'"&#*!|>%@`]/.test(scalar) || /:(?: |$)/.test(scalar)) return null;
+        || /[\x00-\x1f\x7f-\x9f\u2028\u2029\[\]{}'"&#*!|>%@`]|:(?: |$)/.test(scalar)) return null;
       rules.push(scalar);
+    } else {
+      if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(scalar)) return null;
+      if (first === 34) {
+        try {
+          const value = JSON.parse(scalar);
+          if (typeof value !== 'string') return null;
+          rules.push(value);
+        } catch { return null; }
+      } else if (first === 39 && scalar.endsWith("'")) {
+        const inner = scalar.slice(1, -1);
+        if (!inner.includes("'")) rules.push(inner);
+        else if (/^(?:[^']|'')*$/.test(inner)) rules.push(inner.replace(/''/g, "'"));
+        else return null;
+      } else return null;
     }
   }
   if (!rules.length) return null;
