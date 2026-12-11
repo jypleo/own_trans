@@ -31,7 +31,7 @@ class Settings:
     refresh_seconds: int = 3600
     retry_seconds: int = 60
     max_stale_seconds: int = 86400
-    timeout_seconds: int = 25
+    timeout_seconds: int = 120
 
     def __post_init__(self):
         if not self.email or not self.password:
@@ -86,7 +86,7 @@ class Settings:
                 refresh_seconds=int(os.getenv("REFRESH_INTERVAL_SECONDS", "3600")),
                 retry_seconds=int(os.getenv("RETRY_INTERVAL_SECONDS", "60")),
                 max_stale_seconds=int(os.getenv("MAX_STALE_SECONDS", "86400")),
-                timeout_seconds=int(os.getenv("UPSTREAM_TIMEOUT_SECONDS", "25")),
+                timeout_seconds=int(os.getenv("UPSTREAM_TIMEOUT_SECONDS", "120")),
             )
         except (ValueError, OSError):
             raise ConfigError("invalid_environment") from None

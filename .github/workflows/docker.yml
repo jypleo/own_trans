@@ -110,6 +110,18 @@ jobs:
               assert isinstance(yaml.safe_load(path.read_text()), dict)
           '
           docker exec --user 10001:10001 own-trans-test python -c 'from pathlib import Path; Path("/config/extra-rules.yaml").write_text("rules: []\n# restart-preserve-test\n")'
+          # Seed a synthetic last-good snapshot (no provider credentials/network).
+          docker exec --user 10001:10001 own-trans-test python -c '
+          import time
+          from own_trans.cache import SnapshotCache
+          from own_trans.settings import Settings
+          config = {
+              "proxies": [{"name": "ci-node", "type": "trojan", "server": "example.invalid", "port": 443, "password": "synthetic"}],
+              "proxy-groups": [{"name": "🚀 节点选择", "type": "select", "proxies": ["ci-node"]}],
+              "rules": ["MATCH,🚀 节点选择"],
+          }
+          SnapshotCache(Settings.from_env()).save(config, config, time.time())
+          '
           # Reproduce NAS/root-only ownership on existing files too.
           docker stop own-trans-test
           sudo chown root:root /tmp/own-trans-config /tmp/own-trans-config/extra-nodes.yaml /tmp/own-trans-config/extra-rules.yaml
@@ -122,6 +134,10 @@ jobs:
           done
           curl -fsS http://127.0.0.1:18080/healthz
           docker exec --user 10001:10001 own-trans-test python -c 'from pathlib import Path; assert "restart-preserve-test" in Path("/config/extra-rules.yaml").read_text()'
+          # Cached subscription must be immediately usable despite an offline upstream.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/subscription.yaml)" = 401
+          curl -fsS -H 'Authorization: Bearer ci-test-token-at-least-32-characters' http://127.0.0.1:18080/subscription.yaml | grep -q ci-node
+          docker exec --user 10001:10001 own-trans-test python -c 'from pathlib import Path; assert Path("/config/.last-good.json").stat().st_mode & 0o777 == 0o600'
       - name: Publish verified image
         if: github.event_name != 'pull_request'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7

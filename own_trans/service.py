@@ -8,6 +8,7 @@ from pathlib import Path
 
 import yaml
 
+from .cache import SnapshotCache
 from .errors import ConfigError
 from .merge import compose
 from .yaml_io import MAX_BYTES, load_yaml
@@ -16,10 +17,15 @@ log = logging.getLogger("own_trans")
 
 
 class SubscriptionService:
-    def __init__(self, settings, provider, clock=time.monotonic):
+    def __init__(self, settings, provider, clock=time.monotonic, *, wall_clock=time.time):
         self.settings = settings
         self.provider = provider
         self.clock = clock
+        self.wall_clock = wall_clock
+        self.cache = SnapshotCache(settings)
+        self.cache_error = None
+        self.restored_cache = False
+        self.base_wall = None
         self.lock = threading.RLock()
         self.refresh_lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -34,6 +40,41 @@ class SubscriptionService:
         self.file_key = None
         self.generation = 0
         self.next_refresh = self.clock()
+        self.restore_cache()
+
+    def restore_cache(self):
+        try:
+            snapshot = self.cache.load(self.wall_clock())
+            if snapshot is None:
+                return
+            base, merged, fetched, age = snapshot
+            body = yaml.safe_dump(merged, allow_unicode=True, sort_keys=False).encode()
+            if len(body) > 2 * MAX_BYTES:
+                raise ConfigError("cache_too_large")
+            self.base, self.body = base, body
+            self.base_wall = fetched
+            self.base_at = self.clock() - age
+            self.published_at = self.base_at
+            self.generation += 1
+            self.restored_cache = True
+            # Apply current local files; invalid edits retain the saved final output.
+            self.rebuild()
+            log.info("cache_restored")
+        except ConfigError as error:
+            self.cache_error = str(error)
+            log.warning("cache_restore_failed code=%s", error)
+        except Exception:
+            self.cache_error = "cache_load_failed"
+            log.warning("cache_restore_failed code=cache_load_failed")
+
+    def persist(self, merged):
+        try:
+            self.cache.save(self.base, merged, self.base_wall)
+            self.cache_error = None
+        except ConfigError as error:
+            if self.cache_error != str(error):
+                log.warning("cache_save_failed code=%s", error)
+            self.cache_error = str(error)
 
     def read_file(self, name):
         try:
@@ -66,6 +107,7 @@ class SubscriptionService:
             # Editing local files must not renew the upstream freshness clock.
             self.published_at = self.base_at
             self.local_error = None
+            self.persist(merged)
         except ConfigError as error:
             if self.local_error != str(error):
                 log.warning("local_config_failed code=%s", error)
@@ -86,6 +128,8 @@ class SubscriptionService:
             with self.lock:
                 self.base = candidate
                 self.base_at = self.clock()
+                self.base_wall = self.wall_clock()
+                self.restored_cache = False
                 self.generation += 1
                 self.rebuild()
                 self.last_error = None
@@ -113,7 +157,9 @@ class SubscriptionService:
                 raise ConfigError("subscription_not_ready")
             if self.clock() - self.published_at > self.settings.max_stale_seconds:
                 raise ConfigError("subscription_cache_expired")
-            return self.body, bool(self.last_error or self.local_error)
+            return self.body, bool(
+                self.last_error or self.local_error or self.cache_error or self.restored_cache
+            )
 
     def status(self):
         with self.lock:
@@ -124,9 +170,13 @@ class SubscriptionService:
             )
             return {
                 "ready": ready,
-                "degraded": bool(self.last_error or self.local_error),
+                "degraded": bool(
+                    self.last_error or self.local_error or self.cache_error or self.restored_cache
+                ),
                 "upstream_error": self.last_error,
                 "local_error": self.local_error,
+                "cache_error": self.cache_error,
+                "using_persistent_cache": self.restored_cache,
                 "age_seconds": None if self.published_at is None else int(self.clock() - self.published_at),
             }
 
