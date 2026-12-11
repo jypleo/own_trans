@@ -20,8 +20,9 @@ export function settings(env) {
   try { api = new URL(env.PROVIDER_API_BASE); } catch { fail('invalid_api_base'); }
   if (api.protocol !== 'https:' || api.username || api.password || api.port || api.pathname !== '/' || api.search || api.hash || !publicHostname(api.hostname)) fail('invalid_api_base');
   const hosts = (env.SUBSCRIPTION_ALLOWED_HOSTS ?? '').split(',').map(h => h.trim().toLowerCase()).filter(Boolean);
-  if (!hosts.length || hosts.some(h => !publicHostname(h))) fail('invalid_subscription_allowed_hosts');
-  const portValues = String(env.SUBSCRIPTION_ALLOWED_PORTS ?? '443').split(',').map(p => p.trim());
+  if (hosts.some(h => !publicHostname(h))) fail('invalid_subscription_allowed_hosts');
+  const portValues = String(env.SUBSCRIPTION_ALLOWED_PORTS ?? '').trim()
+    ? String(env.SUBSCRIPTION_ALLOWED_PORTS).split(',').map(p => p.trim()) : [];
   if (portValues.some(p => !/^[1-9][0-9]{0,4}$/.test(p) || Number(p) > 65535)) fail('invalid_subscription_allowed_ports');
   const ports = [...new Set(portValues.map(Number))];
   const timeout = Number(env.UPSTREAM_TIMEOUT_SECONDS ?? 120);
@@ -58,13 +59,14 @@ export function subscriptionUrl(value, config, onTarget = () => {}) {
   if (!['http:', 'https:'].includes(url.protocol)) fail('invalid_subscription_url_scheme_not_supported');
   if (url.username || url.password) fail('invalid_subscription_url_credentials_not_allowed');
   if (url.hash) fail('invalid_subscription_url_fragment_not_allowed');
-  if (!config.hosts.includes(url.hostname.toLowerCase())) fail('subscription_host_not_allowlisted');
-  // Only expose validated allowlisted target fields, never arbitrary upstream strings.
+  if (!publicHostname(url.hostname) || /(?:^|\.)(?:home\.arpa|onion)$/i.test(url.hostname)) fail('invalid_subscription_url_host_not_public');
+  if (config.hosts.length && !config.hosts.includes(url.hostname.toLowerCase())) fail('subscription_host_not_allowlisted');
+  // Only expose validated public-hostname target fields, never arbitrary upstream strings.
   onTarget({ scheme: url.protocol.slice(0, -1), hostname: url.hostname.toLowerCase(),
     port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)) });
   // Same-host upgrade, exactly as Docker: no plaintext request or redirects.
   url.protocol = 'https:';
-  if (!config.ports.includes(Number(url.port || 443))) fail('invalid_subscription_url_port_not_supported');
+  if (config.ports.length && !config.ports.includes(Number(url.port || 443))) fail('invalid_subscription_url_port_not_supported');
   return url.href;
 }
 
@@ -93,11 +95,12 @@ async function boundedBody(response, limit) {
 export async function generate(env, config, fetcher = fetch, mode = 'full') {
   text(env.PROVIDER_EMAIL); text(env.PROVIDER_PASSWORD);
   const stages = {}, timings = {}, upstreamBytes = {}, completed = [];
-  let activeStage = 'login', inputBytes = 0, outputBytes = 0, report, subscriptionTarget;
-  const snapshot = () => ({ engine: 'event-yaml-v2', mode, active_stage: activeStage,
+  let activeStage = 'login', inputBytes = 0, outputBytes = 0, report, subscriptionTarget, parsePath;
+  const snapshot = () => ({ engine: 'event-yaml-v3-rules', mode, active_stage: activeStage,
     completed_stages: [...completed], stages: { ...stages }, timings: { ...timings },
     upstream_bytes: { ...upstreamBytes }, input_bytes: inputBytes, output_bytes: outputBytes,
     ...(report ? { report } : {}),
+    ...(parsePath ? { yaml_parse_path: parsePath } : {}),
     ...(subscriptionTarget ? { subscription_target: { ...subscriptionTarget } } : {}),
     timing_note: 'wall-clock durations, NOT Cloudflare billed CPU time; compute timings may be zero in Workers' });
   async function read(stage, url, { auth, body, subscription = false } = {}) {
@@ -157,7 +160,7 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
     if (mode === 'download') return { diagnostics: snapshot() };
     activeStage = 'yaml_parse';
     let start = performance.now();
-    const official = parseYaml(raw);
+    const official = parseYaml(raw, path => { parsePath = path; });
     timings.yaml_parse_wall_ms = performance.now() - start;
     completed.push('yaml_parse');
     if (mode === 'parse') return { diagnostics: snapshot() };
@@ -203,7 +206,7 @@ export function createWorker(fetcher = fetch) {
         if (url.pathname === '/probe') return json({ ok: true, ...result.diagnostics });
         return new Response(result.yaml, { headers: { ...SECURITY, 'Content-Type': 'application/yaml; charset=utf-8',
           'Content-Disposition': 'inline; filename="subscription.yaml"', 'X-Subscription-Source': 'live',
-          'X-Experiment-Engine': 'event-yaml-v2', 'X-Experiment-Added-Nodes': String(result.diagnostics.report.added) } });
+          'X-Experiment-Engine': 'event-yaml-v3-rules', 'X-Experiment-Added-Nodes': String(result.diagnostics.report.added) } });
       } catch (error) {
         // Never log exception messages, URLs, headers, credentials or YAML.
         return json({ error: error instanceof SafeError ? error.message : 'internal_error',

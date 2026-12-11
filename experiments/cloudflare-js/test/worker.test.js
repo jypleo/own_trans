@@ -8,7 +8,7 @@ import { buildComplete, parseYaml, SafeError, serialize } from '../src/core.js';
 const UUID = '12345678-1234-4123-8123-123456789abc';
 export const env = { PROVIDER_EMAIL: 'EMAIL_SECRET', PROVIDER_PASSWORD: 'PASSWORD_SECRET',
   PROVIDER_API_BASE: 'https://api.provider.example', SUBSCRIPTION_ALLOWED_HOSTS: 'subscription.provider.example',
-  SUBSCRIPTION_TOKEN: 'secret-token-at-least-32-characters-123', PROVIDER_USER_AGENT: 'private-client/1.0' };
+  SUBSCRIPTION_ALLOWED_PORTS: '443', SUBSCRIPTION_TOKEN: 'secret-token-at-least-32-characters-123', PROVIDER_USER_AGENT: 'private-client/1.0' };
 const base = () => ({ proxies: [{ name: 'normal', type: 'trojan', server: 'official.example', port: 443, password: UUID }],
   'proxy-groups': [{ name: '🚀 节点选择', type: 'select', proxies: ['normal'] }], rules: ['MATCH,🚀 节点选择'],
   dns: { enable: true, nameserver: ['https://dns.example/dns-query'] } });
@@ -33,7 +33,7 @@ test('live subscription adds missing nodes and preserves DNS, rules and official
   const worker = createWorker(fakeFetch(calls));
   const response = await worker.fetch(req(), env);
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v2');
+  assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v3-rules');
   const value = parse(await response.text());
   assert.equal(value.proxies.length, 2);
   assert.deepEqual(value.proxies[0], base().proxies[0]);
@@ -241,7 +241,7 @@ const invalidSubscriptionCases = [
   ['credentials', 'https://USER_SECRET:PASS_SECRET@subscription.provider.example/PRIVATE_PATH?token=SUB_SECRET', 'invalid_subscription_url_credentials_not_allowed'],
   ['fragment', 'https://subscription.provider.example/PRIVATE_PATH?token=SUB_SECRET#FRAGMENT_SECRET', 'invalid_subscription_url_fragment_not_allowed'],
   ['HTTPS port', 'https://subscription.provider.example:8443/PRIVATE_PATH?token=SUB_SECRET', 'invalid_subscription_url_port_not_supported'],
-  ['host', 'https://UNLISTED_SECRET.example/PRIVATE_PATH?token=SUB_SECRET', 'subscription_host_not_allowlisted'],
+  ['host', 'https://unlisted-secret.example/PRIVATE_PATH?token=SUB_SECRET', 'subscription_host_not_allowlisted'],
 ];
 for (const [label, value, code] of invalidSubscriptionCases) {
   test('subscription URL diagnosis identifies ' + label + ' without disclosing the returned URL', async () => {
@@ -370,7 +370,7 @@ test('explicit HTTPS port allowlist permits download without forwarding account 
   assert.throws(() => subscriptionUrl('https://evil.example:8443/sub', settings({ ...env, SUBSCRIPTION_ALLOWED_PORTS: '443,8443' })), SafeError);
 });
 
-for (const ports of ['', '0', '65536', '443,', '443,*', '443,abc', '4.43', '0443', '443\n8443']) {
+for (const ports of ['0', '65536', '443,', '443,*', '443,abc', '4.43', '0443', '443\n8443']) {
   test('invalid port allowlist rejected: ' + JSON.stringify(ports), () => {
     assert.throws(() => settings({ ...env, SUBSCRIPTION_ALLOWED_PORTS: ports }), { message: 'invalid_subscription_allowed_ports' });
   });
@@ -382,11 +382,63 @@ for (const value of ['http://subscription.provider.example:8443/sub', 'https://s
   });
 }
 test('untrusted hosts and credential-bearing URLs do not expose target metadata', async () => {
-  for (const value of ['https://UNLISTED_SECRET.example:8443/PRIVATE_PATH', 'https://USER_SECRET:PASS_SECRET@subscription.provider.example:8443/sub']) {
+  for (const value of ['https://unlisted-secret.example:8443/PRIVATE_PATH', 'https://USER_SECRET:PASS_SECRET@subscription.provider.example:8443/sub']) {
     const worker = createWorker(fakeFetch([], url => url.endsWith('/getSubscribe') ? Response.json({ data: { uuid: UUID, subscribe_url: value } }) : null));
     const response = await worker.fetch(req('/probe', env.SUBSCRIPTION_TOKEN, 'POST'), env);
     const data = await response.json();
     assert.equal(data.diagnostics.subscription_target, undefined);
     for (const secret of ['UNLISTED_SECRET', 'USER_SECRET', 'PASS_SECRET', 'PRIVATE_PATH']) assert.ok(!JSON.stringify(data).includes(secret));
   }
+});
+
+const automaticEnv = () => {
+  const value = { ...env };
+  delete value.SUBSCRIPTION_ALLOWED_HOSTS;
+  delete value.SUBSCRIPTION_ALLOWED_PORTS;
+  return value;
+};
+test('automatic download accepts rotating public host and HTTPS port with no account headers', async () => {
+  for (const extra of [{}, { SUBSCRIPTION_ALLOWED_HOSTS: ' ', SUBSCRIPTION_ALLOWED_PORTS: '' }]) {
+    const calls = [];
+    const worker = createWorker(fakeFetch(calls, url => url.endsWith('/getSubscribe')
+      ? Response.json({ data: { uuid: UUID, subscribe_url: 'http://rotating.provider.example:8443/sub?token=SUB_SECRET' } }) : null));
+    const response = await worker.fetch(req('/probe?mode=download', env.SUBSCRIPTION_TOKEN, 'POST'), { ...automaticEnv(), ...extra });
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.subscription_target.hostname, 'rotating.provider.example');
+    assert.equal(calls[3].url, 'https://rotating.provider.example:8443/sub?token=SUB_SECRET');
+    assert.equal(calls[3].options.headers.Authorization, undefined);
+    assert.equal(calls[3].options.headers.Cookie, undefined);
+    assert.equal(calls[3].options.redirect, 'manual');
+  }
+});
+for (const host of ['127.0.0.1', '2130706433', '0x7f000001', '10.0.0.1', '169.254.169.254', '[::1]', '[::ffff:127.0.0.1]', 'localhost', 'host.local', 'host.internal', 'host.home.arpa', 'service.onion']) {
+  test('automatic download rejects non-public target syntax: ' + host, async () => {
+    const calls = [];
+    const worker = createWorker(fakeFetch(calls, url => url.endsWith('/getSubscribe')
+      ? Response.json({ data: { uuid: UUID, subscribe_url: 'https://' + host + '/PRIVATE?token=SUB_SECRET' } }) : null));
+    const response = await worker.fetch(req('/probe', env.SUBSCRIPTION_TOKEN, 'POST'), automaticEnv());
+    assert.equal(response.status, 503);
+    const data = await response.json();
+    assert.equal(data.error, 'invalid_subscription_url_host_not_public');
+    assert.equal(data.diagnostics.subscription_target, undefined);
+    assert.equal(calls.length, 3);
+    assert.ok(!JSON.stringify(data).includes('SUB_SECRET'));
+  });
+}
+test('host and port strict modes are independently optional', () => {
+  assert.throws(() => subscriptionUrl('https://new.example/sub', settings({ ...automaticEnv(), SUBSCRIPTION_ALLOWED_HOSTS: 'subscription.provider.example' })), { message: 'subscription_host_not_allowlisted' });
+  assert.throws(() => subscriptionUrl('https://new.example:8443/sub', settings({ ...automaticEnv(), SUBSCRIPTION_ALLOWED_PORTS: '443' })), { message: 'invalid_subscription_url_port_not_supported' });
+  assert.equal(subscriptionUrl('https://new.example/sub', settings({ ...automaticEnv(), SUBSCRIPTION_ALLOWED_PORTS: '443' })), 'https://new.example/sub');
+});
+
+test('automatic mode still rejects credentials, fragments, schemes and redirects', async () => {
+  const config = settings(automaticEnv());
+  for (const value of ['https://user:pass@new.example/sub', 'https://new.example/sub#fragment', 'file:///tmp/sub', 'https://new.example/sub\n']) assert.throws(() => subscriptionUrl(value, config), SafeError);
+  const calls = [];
+  const worker = createWorker(fakeFetch(calls, url => url.includes('SUB_SECRET') ? new Response('', { status: 302, headers: { Location: 'https://127.0.0.1/sub' } }) : null));
+  const response = await worker.fetch(req(), automaticEnv());
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: 'upstream_http_302_stage_subscription_download' });
+  assert.equal(calls.length, 4);
 });

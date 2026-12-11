@@ -40,7 +40,6 @@ npm run deploy
 npx wrangler secret put PROVIDER_EMAIL
 npx wrangler secret put PROVIDER_PASSWORD
 npx wrangler secret put PROVIDER_API_BASE
-npx wrangler secret put SUBSCRIPTION_ALLOWED_HOSTS
 npx wrangler secret put SUBSCRIPTION_TOKEN
 npx wrangler secret put PROVIDER_USER_AGENT
 ```
@@ -50,8 +49,8 @@ npx wrangler secret put PROVIDER_USER_AGENT
 | `PROVIDER_EMAIL` | 现有 Docker 的供应商登录邮箱 |
 | `PROVIDER_PASSWORD` | 同一账号的密码 |
 | `PROVIDER_API_BASE` | 同 Docker 的完整 HTTPS API origin，不带 `/api/v1/...` 路径 |
-| `SUBSCRIPTION_ALLOWED_PORTS` | 可选，订阅下载 HTTPS 端口白名单，逗号分隔；默认 `443`。确认端口后才添加，如 `443,8443`，不是 Worker 反代端口。建议保存为 Secret，避免后续部署覆盖 |
-| `SUBSCRIPTION_ALLOWED_HOSTS` | 同 Docker 的订阅下载域名白名单，逗号分隔，不带协议、路径或端口 |
+| `SUBSCRIPTION_ALLOWED_PORTS` | 可选严格模式：逗号分隔，如 `443,8443`；不填或空白时不限制下载端口，仅发送 HTTPS。非 Worker 反代端口 |
+| `SUBSCRIPTION_ALLOWED_HOSTS` | 可选严格模式：逗号分隔，不带协议、路径或端口；不填或空白时自动使用官方接口返回的公网域名格式地址 |
 | `SUBSCRIPTION_TOKEN` | 建议另生成一个独立随机 Token，至少 32 位可打印 ASCII 字符；它不是登录授权或供应商订阅令牌 |
 | `PROVIDER_USER_AGENT` | 使用 Docker 中已验证可用的值；若省略，默认实验标识可能被供应商拒绝 |
 
@@ -129,9 +128,9 @@ unset TOKEN
 
 ## 5. 安全与当前边界
 
-- API 必须是合法 HTTPS 域名/443，订阅必须是预先允许的下载域名/443；同主机 HTTP 地址只会升级为 HTTPS，不发送明文请求。
+- API 仍固定为配置的合法 HTTPS 域名/443。订阅默认自动使用该 API 登录后返回的下载域名和端口；只发送 HTTPS，同主机 HTTP 地址升级，不发送明文请求。显式填写下载白名单变量时仍启用对应限制。
 - 上游重定向一律拒绝；下载不携带 API 的 Authorization、Cookie 或密码；TLS 校验不关闭。
-- Worker 只使用可信 Secrets 指定的上游，不提供任意 URL 代理。该实验使用 Workers 原生 fetch，不复制 Docker 的 DNS 解析和 IP 固定策略；不能将域名允许列表描述成完整的 DNS 重绑定防护。
+- Worker 只使用固定官方 API 登录后返回的下载地址，不提供外部 URL 代理。拒绝所有 IP 字面量（含公网 IP、IPv6、非常规数字 IP）、本机及常见内网域名后缀。使用 Workers 原生 fetch，不做 DNS 解析/IP 固定：仅校验域名格式，不能保证域名不会解析到私网或发生 DNS 重绑定。隔离环境不等于没有 SSRF 风险；自动模式更信任供应商，建议仅自用，不绑定私人网络能力。
 - 无 KV、无日志输出、不保留原始上游响应。wrangler 配置默认关闭 Workers Observability 日志；仍需检查账户/域名的其他请求日志、代理和监控，避免记录完整 query Token。
 - 下载接口支持 query Token 或 Bearer（两者不能同时存在，重复 Token 拒绝）；诊断仅允许 `POST` + Bearer。无 CORS 授权，不允许陌生网站读取结果。
 - 实验暂无全局限频/并发锁；持有 Token 的每一次调用都会登录供应商，请勿公开链接或做压力测试。
@@ -146,7 +145,7 @@ unset TOKEN
 
 ## 6. 订阅地址校验的脱敏错误码
 
-这组错误来自上游 `getSubscribe` 返回的 `subscribe_url`，不是访问 Worker 的 Token 链接。接口仍返回 HTTP 503 和固定 `error` 字段；普通订阅错误不会附加地址、域名、端口值、路径、参数、令牌或原始异常信息。仅 Bearer 授权的 `/probe` 在协议、凭据、fragment 和域名检查通过后，返回 `diagnostics.subscription_target`（`scheme`、`hostname`、`port`）；绝不返回完整 URL、路径或参数。域名必须已在白名单，未受信任域名及内嵌凭据不会显示。
+这组错误来自上游 `getSubscribe` 返回的 `subscribe_url`，不是访问 Worker 的 Token 链接。接口仍返回 HTTP 503 和固定 `error` 字段；普通订阅错误不会附加地址、域名、端口值、路径、参数、令牌或原始异常信息。仅 Bearer 授权的 `/probe` 在协议、凭据、fragment 和域名检查通过后，返回 `diagnostics.subscription_target`（`scheme`、`hostname`、`port`）；绝不返回完整 URL、路径或参数。仅通过公网域名格式检查（以及可选白名单）的目标会显示；内嵌凭据不会显示。
 
 | 错误码 | 原因 |
 | --- | --- |
@@ -160,11 +159,14 @@ unset TOKEN
 | `invalid_subscription_url_credentials_not_allowed` | URL 内嵌账号密码 |
 | `invalid_subscription_url_fragment_not_allowed` | 含非空 fragment |
 | `invalid_subscription_url_port_not_supported` | 升级到 HTTPS 后的目标端口未列入 `SUBSCRIPTION_ALLOWED_PORTS` |
+| `invalid_subscription_url_host_not_public` | 非公网域名格式、IP 字面量或本机/内网后缀 |
 | `subscription_host_not_allowlisted` | 下载域名不在预配置允许列表中（沿用原错误码） |
 
-多个问题同时存在时只报告第一个。默认端口按 URL 标准规范化；HTTP 地址仍只升级到同域名 HTTPS，不实际发送 HTTP 请求。未增加重试或缓存。默认仍仅允许 HTTPS 443；非默认端口必须显式授权，域名白名单仍同时生效。HTTP 默认端口 80 升级为 HTTPS 443；HTTP 显式 443 也升级为 HTTPS 443，其他显式端口升级时保留并检查端口白名单；始终不发送明文请求。诊断字段表示上游原始地址的协议和有效端口（HTTP 默认 80，HTTPS 默认 443），不是完整 URL。
+多个问题同时存在时只报告第一个。默认端口按 URL 标准规范化；HTTP 地址仍只升级到同域名 HTTPS，不实际发送 HTTP 请求。未增加重试或缓存。默认不维护下载域名和端口白名单；填写可选变量时，域名及端口白名单分别生效。HTTP 默认端口 80 升级为 HTTPS 443；HTTP 显式 443 也升级为 HTTPS 443，其他显式端口升级时保留并检查可选端口白名单；始终不发送明文请求。诊断字段表示上游原始地址的协议和有效端口（HTTP 默认 80，HTTPS 默认 443），不是完整 URL。
 
-排查步骤：先部署并运行网页串行测试；发生端口失败时复制报告，只核对 `subscription_target`。确认该域名和端口确为服务商下载站点后，在 Worker 运行时增加 Secret `SUBSCRIPTION_ALLOWED_PORTS=443,实际端口` 并部署，再次测试。不知道实际端口时不要猜测、不要填通配符或全部端口。切勿分享完整订阅链接或 YAML。
+已有部署迁移：在 Cloudflare 的 Worker → Settings → Variables and Secrets 删除 `SUBSCRIPTION_ALLOWED_HOSTS` 和 `SUBSCRIPTION_ALLOWED_PORTS` 后部署保存（仅推送代码不会自动删除已有 Secret）。不填/空白即自动模式；保留旧值就继续严格限制。其他账号、密码、API、UA 和访问 Token 均保留。Docker 版不受影响。域名/端口检查分别可选，不支持 `*`。
+
+部署后运行网页串行测试；若仍失败，只分享错误码和脱敏报告，切勿分享完整订阅链接或 YAML。
 
 ## 7. 网页诊断（无需命令行）
 
@@ -182,3 +184,11 @@ Token 仅留在页面内存，不放入 URL、不使用浏览器持久存储；�
 `/probe` 默认或 `?mode=full` 保持完整流程；新增 `download` / `parse` / `merge` 模式，均只接受 POST + Bearer。普通订阅接口始终生成完整配置，不受 mode 参数影响。
 
 **所有页面及服务端阶段耗时都是墙钟耗时，不是 Cloudflare 计费 CPU。** Workers 对计时器有限制，纯计算阶段可能显示 0 ms。需要结合 Cloudflare 对应版本/时段的 CPU 指标或生产 CPU Profiler；不同请求的阶段耗时不可直接相减当成 CPU，也不据此承诺免费版可用。
+
+## 8. 第二轮 CPU 优化：尾部规则快速路径
+
+`event-yaml-v3-rules` 针对末尾顶层 `rules:` 的单行字符串列表增加受限快速路径，避免为每条普通规则分配完整 YAML 事件。普通规则、JSON 双引号字符串及 YAML 单引号字符串受支持；规则顺序、重复条目和转义值不变。剩余配置仍由原严格解析器处理，使用真实 `rules: []` 占位以验证上下文、根类型和重复键。注释、复杂结构、多行标量、特殊语法或不确定上下文自动回退完整解析，文件大小、锚点/别名、重复键、非字符串键和多文档限制保持。
+
+诊断新增 `yaml_parse_path`：`trailing-rules` 表示命中快速路径，`strict` 表示回退。此字段不含任何配置内容；不要为了命中快路径修改供应商规则含义。
+
+离线 `npm run bench` 额外保留上一版事件解析器作为 `previous_event_v2`，同一份输入和相同输出进行比较。一次本地热运行、3,501 条规则、192,296 字节的合成样本：解析墙钟中位数 1.96 → 1.24 ms，完整流水线 Node CPU 中位数 3.40 → 2.65 ms。仅代表本机合成热基准，不是线上 CPU，不承诺免费限额内运行。真实订阅若不符合快速路径会回退，需要部署后通过 `yaml_parse_path` 确认；本轮没有持有或使用真实订阅配置。

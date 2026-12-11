@@ -20,14 +20,16 @@ const mf = new Miniflare(convertV4MiniflareOptions({
   compatibilityDate: '2026-12-11',
   compatibilityFlags: ['nodejs_compat'],
   bindings: { PROVIDER_EMAIL: 'synthetic', PROVIDER_PASSWORD: 'synthetic', PROVIDER_API_BASE: 'https://api.provider.example',
-    SUBSCRIPTION_ALLOWED_HOSTS: 'subscription.provider.example', SUBSCRIPTION_TOKEN: token },
+    SUBSCRIPTION_TOKEN: token },
   outboundService: async request => {
     calls++;
     const url = new URL(request.url);
     if (url.pathname.endsWith('/login')) return Response.json({ data: { auth_data: 'Bearer SYNTHETIC_AUTH' } });
-    if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixture.uuid, subscribe_url: invalidSubscription ? 'https://subscription.provider.example:8443/PRIVATE_PATH?token=SUB_SECRET' : 'https://subscription.provider.example/sub?token=synthetic' } });
+    if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixture.uuid, subscribe_url: invalidSubscription ? 'https://127.0.0.1/PRIVATE_PATH?token=SUB_SECRET' : 'https://rotating.provider.example:8443/sub?token=synthetic' } });
     if (url.pathname.endsWith('/fetch')) return Response.json({ data: fixture.nodes });
-    assert.equal(url.hostname, 'subscription.provider.example');
+    assert.equal(url.hostname, 'rotating.provider.example');
+    assert.equal(url.protocol, 'https:');
+    assert.equal(url.port, '8443');
     assert.equal(request.headers.get('Authorization'), null);
     assert.equal(request.headers.get('Cookie'), null);
     return new Response(stringify(fixture.official));
@@ -41,7 +43,7 @@ try {
     fixture = entry;
     const response = await mf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
     assert.equal(response.status, 200, await response.clone().text());
-    assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v2');
+    assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v3-rules');
     assert.deepEqual(parse(await response.text()), fixture.expected);
     console.log('workerd parity OK:', entry.name);
   }
@@ -56,6 +58,7 @@ try {
     assert.equal(probe.status, 200);
     const data = await probe.json();
     assert.equal(data.mode, mode);
+    if (mode !== 'download') assert.equal(data.yaml_parse_path, 'trailing-rules');
     assert.equal(data.output_bytes > 0, mode === 'full');
     assert.equal(data.yaml, undefined);
   }
@@ -79,7 +82,7 @@ try {
   const before = calls;
   const invalid = await mf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
   assert.equal(invalid.status, 503);
-  assert.deepEqual(await invalid.json(), { error: 'invalid_subscription_url_port_not_supported' });
+  assert.deepEqual(await invalid.json(), { error: 'invalid_subscription_url_host_not_public' });
   assert.equal(calls - before, 3, 'invalid URL must not trigger download');
   const failedProbe = await mf.dispatchFetch('https://worker.example/probe', {
     method: 'POST', headers: { Authorization: 'Bearer ' + token },

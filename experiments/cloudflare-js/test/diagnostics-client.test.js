@@ -27,7 +27,7 @@ function harness(fetcher) {
   });
   return { els, calls, waits, copied, events, report: () => JSON.parse(els.report.textContent) };
 }
-const result = () => Response.json({ ok: true, engine: 'event-yaml-v2', input_bytes: 100, output_bytes: 120,
+const result = () => Response.json({ ok: true, engine: 'event-yaml-v3-rules', input_bytes: 100, output_bytes: 120,
   active_stage: 'yaml_serialize', completed_stages: ['login', 'yaml_serialize'], stages: { login: 200 },
   timings: { login_wall_ms: 12 }, report: { total: 41 } });
 
@@ -39,7 +39,7 @@ test('client requires token and runs nothing on page load', async () => {
 });
 
 test('client uses Bearer only, copies only allowed metadata and never persists or echoes token', async () => {
-  const h = harness(() => Response.json({ ok: true, engine: 'event-yaml-v2', input_bytes: 12, secret: 'PAYLOAD_SECRET',
+  const h = harness(() => Response.json({ ok: true, engine: 'event-yaml-v3-rules', input_bytes: 12, secret: 'PAYLOAD_SECRET',
     report: { total: 41, secret: 'PAYLOAD_SECRET' }, stages: { login: 200, secret: 'PAYLOAD_SECRET' },
     timings: { login_wall_ms: 12, secret: 'PAYLOAD_SECRET' } }));
   h.els.token.value = 'TOKEN_SECRET';

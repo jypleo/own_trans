@@ -21,7 +21,7 @@ const PAGE = `<!doctype html>
 <p id="status" role="status" aria-live="polite">等待开始 · 不会自动发起测试</p></section>
 <section><div class="section-head"><h2>02 / 脱敏结果</h2><button id="copy" type="button" disabled>复制诊断报告</button></div>
 <div class="table-wrap"><table><thead><tr><th>时间</th><th>范围</th><th>HTTP</th><th>浏览器总耗时</th><th>结果 / 失败阶段</th></tr></thead><tbody id="results"></tbody></table></div>
-<pre id="report" tabindex="0">暂无报告</pre><p class="hint">最多保留最近 30 条。仅增加白名单下载域名、协议和端口诊断；不展示或复制密码、Token、完整订阅地址、节点名称及连接参数。上游返回的原始正文不会出现在报告里。</p></section>
+<pre id="report" tabindex="0">暂无报告</pre><p class="hint">最多保留最近 30 条。仅增加下载域名、协议和端口诊断；不展示或复制密码、Token、完整订阅地址、节点名称及连接参数。上游返回的原始正文不会出现在报告里。</p></section>
 <section><h2>如何定位 CPU？</h2><ol><li>先运行一次完整流程，检查错误码、输入大小和阶段耗时。</li><li>分别选择对照 A / B / C，在不同时段手动测试；记录测试时间，到 Cloudflare 筛选同一部署版本及对应时段。</li><li>纯计算阶段耗时可能为 0，不要相减后当作 CPU。需要函数级 CPU 定位时，在 Cloudflare 启动生产 CPU Profiler，再在本页运行一次完整流程。</li><li>分阶段测试每次都是独立实时响应，数据大小、网络和冷启动可能变化；结果只作线索，不是严格 CPU 基准。</li></ol></section>
 <footer>实时获取 · 无缓存回退 · 不改变原订阅链接或 Docker 版</footer>
 </main></body></html>`;
@@ -43,6 +43,7 @@ export const CLIENT_JS = String.raw`(function diagnosticClient() {
     invalid_subscription_url_backslash: '订阅地址含反斜杠',
     invalid_subscription_url_parse_failed: '订阅地址无法解析',
     invalid_subscription_url_port_not_supported: '订阅地址端口不受支持',
+    invalid_subscription_url_host_not_public: '下载地址不是允许的公网域名格式',
     subscription_host_not_allowlisted: '下载域名不在允许列表',
     unauthorized: 'Token 不正确或未提供',
   };
@@ -54,7 +55,8 @@ export const CLIENT_JS = String.raw`(function diagnosticClient() {
   function safeDetails(value) {
     if (!value || typeof value !== 'object') return undefined;
     const out = { timing_note: '墙钟耗时，不是 Cloudflare CPU 时间；计算阶段可能显示 0 ms。' };
-    if (value.engine === 'event-yaml-v2') out.engine = value.engine;
+    if (value.engine === 'event-yaml-v3-rules') out.engine = value.engine;
+    if (['trailing-rules', 'strict'].includes(value.yaml_parse_path)) out.yaml_parse_path = value.yaml_parse_path;
     if (stages.includes(value.active_stage)) out.active_stage = value.active_stage;
     out.completed_stages = Array.isArray(value.completed_stages) ? value.completed_stages.filter(s => stages.includes(s)).slice(0, 8) : [];
     for (const key of ['input_bytes', 'output_bytes']) if (n(value[key]) !== undefined) out[key] = value[key];

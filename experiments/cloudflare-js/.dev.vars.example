@@ -2,6 +2,8 @@
 PROVIDER_EMAIL=replace-privately
 PROVIDER_PASSWORD=replace-privately
 PROVIDER_API_BASE=https://api.provider.example
-SUBSCRIPTION_ALLOWED_HOSTS=subscription.provider.example
+# Optional strict mode; leave empty for rotating provider download sites.
+SUBSCRIPTION_ALLOWED_HOSTS=
+SUBSCRIPTION_ALLOWED_PORTS=
 SUBSCRIPTION_TOKEN=replace-with-at-least-32-random-ascii-characters
 PROVIDER_USER_AGENT=own-trans-js-experiment/0.1

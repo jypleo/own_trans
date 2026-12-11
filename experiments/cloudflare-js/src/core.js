@@ -28,7 +28,55 @@ export function flag(value, fallback = false) {
   fail('invalid_boolean');
 }
 
-export function parseYaml(raw) {
+// Restricted fast path for a trailing root rules list. Anything ambiguous uses
+// the complete parser. Parse the header with a real placeholder mapping entry,
+// so quoted/multiline content, duplicate keys and directives stay validated.
+function trailingRules(raw) {
+  const offset = raw.startsWith('rules:\n') ? 0 : raw.lastIndexOf('\nrules:\n') + 1;
+  if (offset === 0 && !raw.startsWith('rules:\n')) return null;
+  const rules = [];
+  let indent;
+  for (const line of raw.slice(offset + 7).split('\n')) {
+    if (/^ *$/.test(line)) continue;
+    const match = /^( *)- (.+)$/.exec(line);
+    if (!match) return null;
+    if (indent === undefined) indent = match[1];
+    if (indent !== match[1]) return null;
+    const scalar = match[2].replace(/ +$/, '');
+    if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(scalar)) return null;
+    if (scalar.startsWith('"')) {
+      try {
+        const value = JSON.parse(scalar);
+        if (typeof value !== 'string') return null;
+        rules.push(value);
+      } catch { return null; }
+    } else if (/^'(?:[^']|'')*'$/.test(scalar)) {
+      rules.push(scalar.slice(1, -1).replace(/''/g, "'"));
+    } else {
+      // Only unambiguous plain, one-line Clash rules, not arbitrary YAML.
+      if (!/^[A-Z][A-Z0-9-]*,/.test(scalar)
+        || /[\[\]{}'"&#*!|>%@`]/.test(scalar) || /:(?: |$)/.test(scalar)) return null;
+      rules.push(scalar);
+    }
+  }
+  if (!rules.length) return null;
+  let value;
+  try { value = parseYamlStrict(raw.slice(0, offset) + 'rules: []\n'); }
+  catch { return null; }
+  if (!Object.hasOwn(value, 'rules') || !Array.isArray(value.rules) || value.rules.length) return null;
+  value.rules = rules;
+  return value;
+}
+
+export function parseYaml(raw, onPath = () => {}) {
+  if (Buffer.byteLength(raw) > 512 * 1024) fail('experiment_yaml_too_large');
+  const fast = trailingRules(raw);
+  if (fast) { onPath('trailing-rules'); return fast; }
+  onPath('strict');
+  return parseYamlStrict(raw);
+}
+
+export function parseYamlStrict(raw) {
   if (Buffer.byteLength(raw) > 512 * 1024) fail('experiment_yaml_too_large');
   try {
     const events = parseEvents(raw, { maxDepth: 100 });

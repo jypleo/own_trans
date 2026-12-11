@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { parseDocument, stringify, visit } from 'yaml';
-import { parseYaml, buildComplete, serialize } from '../src/core.js';
+import { parseYaml, parseYamlStrict, buildComplete, serialize } from '../src/core.js';
 
 const uuid = '12345678-1234-4123-8123-123456789abc';
 function fixture(rules) {
@@ -48,12 +48,15 @@ function measure(nodes, raw, parse, write) {
     phase_wall_medians_ms: Object.fromEntries(Object.entries(phases).map(([k, v]) => [k, rounded(percentile(v, 0.5))])),
     output: run() };
 }
-for (const rules of [50, 500, 2000]) {
+for (const rules of [50, 500, 2000, 3500]) {
   const { nodes, raw } = fixture(rules);
   const baseline = measure(nodes, raw, legacyParse, legacySerialize);
+  const previous_event_v2 = measure(nodes, raw, parseYamlStrict, serialize);
   const optimized = measure(nodes, raw, parseYaml, serialize);
   assert.deepEqual(legacyParse(optimized.output), legacyParse(baseline.output));
+  assert.deepEqual(legacyParse(optimized.output), legacyParse(previous_event_v2.output));
+  delete previous_event_v2.output;
   delete baseline.output; delete optimized.output;
-  console.log(JSON.stringify({ api_nodes: 41, official_nodes: 30, rules: rules + 1, input_bytes: Buffer.byteLength(raw), baseline, optimized,
+  console.log(JSON.stringify({ api_nodes: 41, official_nodes: 30, rules: rules + 1, input_bytes: Buffer.byteLength(raw), baseline, previous_event_v2, optimized,
     note: 'synthetic hot local Node benchmark only; not Cloudflare CPU, cold-start or real upstream validation' }));
 }
