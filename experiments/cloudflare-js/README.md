@@ -244,6 +244,7 @@ node --cpu-prof --cpu-prof-dir=/tmp scripts/profile-local.js parse
   - 仅在 `authorized()` 鉴权通过后，使用账户与配置指纹的 SHA-256 构造私有虚拟 Key 查询当前 Cloudflare 边缘机房的 `caches.default`（Key 中不含明文 Token、密码或订阅 URL）；
   - 命中时跳过上游请求与 YAML 解析/序列化，直接返回缓存的完整 YAML（响应头 `X-Subscription-Source: edge-cache`，对外仍保持 `Cache-Control: no-store, private`）；
   - `POST /probe` 诊断接口始终实时请求上游，不受边缘缓存影响。
+- **轮换裸 IP / 403 下载地址自动重抽**：部分上游面板在 `getSubscribe` 中配置了随机轮换池，偶发下发裸 IP + 非标端口（如 `http://IP:3690`），会被 Cloudflare Workers 生产 `fetch()` 本地直接拦截为 `HTTP 403`（Error 1003）。现在当 `subscription_download` 返回 `403` 时，Worker 会记住该失败地址（不再重复请求它），并**复用当前已获取的 `auth_data`（不重复调用 `/login`、不重复拉取 `node_list`）**自动重抽 `getSubscribe`（最多尝试 5 次），直至抽中可用域名地址完成下载；`/probe` 诊断新增 `subscription_info_attempts` 显示实际抽取次数。
 
 约 192–199 KB、3,501 条合成规则，本地热运行 1,000 次完整流水线（`npm run profile:local -- full`）对比上一版 `v4`：
 

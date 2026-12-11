@@ -38,6 +38,8 @@ function publicIPv4(host) {
 const isNormalizedIpLiteral = hostname =>
   Boolean(parseIPv4(hostname)) || (hostname.startsWith('[') && hostname.endsWith(']'));
 
+const MAX_SUBSCRIBE_ATTEMPTS = 5;
+
 let cachedSettingsEntry = null;
 
 export function settings(env) {
@@ -164,10 +166,13 @@ export function subscriptionUrl(value, config, onTarget = () => {}, onRejectedHo
 export async function generate(env, config, fetcher = fetch, mode = 'full') {
   text(env.PROVIDER_EMAIL); text(env.PROVIDER_PASSWORD);
   const stages = {}, timings = {}, upstreamBytes = {}, completed = [];
-  let activeStage = 'login', inputBytes = 0, outputBytes = 0, report, subscriptionTarget, parsePath, rejectedHost;
+  let activeStage = 'login', inputBytes = 0, outputBytes = 0, subscribeAttempts = 0;
+  let report, subscriptionTarget, parsePath, rejectedHost;
+  const completeOnce = stage => { if (!completed.includes(stage)) completed.push(stage); };
   const snapshot = () => ({ engine: ENGINE, mode, active_stage: activeStage,
     completed_stages: [...completed], stages: { ...stages }, timings: { ...timings },
     upstream_bytes: { ...upstreamBytes }, input_bytes: inputBytes, output_bytes: outputBytes,
+    ...(subscribeAttempts ? { subscription_info_attempts: subscribeAttempts } : {}),
     ...(report ? { report } : {}),
     ...(rejectedHost ? { rejected_subscription_host: { ...rejectedHost } } : {}),
     ...(parsePath ? { yaml_parse_path: parsePath } : {}),
@@ -191,7 +196,7 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
       const response = await fetcher(url, { method: body ? 'POST' : 'GET', headers,
         body: body ? JSON.stringify(body) : undefined,
         redirect: 'manual', credentials: 'omit', signal: controller.signal });
-      timings[stage + '_headers_wall_ms'] = performance.now() - start;
+      timings[stage + '_headers_wall_ms'] = (timings[stage + '_headers_wall_ms'] ?? 0) + (performance.now() - start);
       stages[stage] = response.status;
       if (response.status < 200 || response.status >= 300) {
         await response.body?.cancel();
@@ -200,34 +205,65 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
       const bodyStart = performance.now();
       const decoded = await readBoundedText(response, subscription ? 512 * 1024 : 2 * 1024 * 1024);
       const raw = decoded.text;
-      timings[stage + '_body_wall_ms'] = performance.now() - bodyStart;
-      upstreamBytes[stage] = decoded.bytes;
-      if (subscription) { completed.push(stage); return raw; }
+      timings[stage + '_body_wall_ms'] = (timings[stage + '_body_wall_ms'] ?? 0) + (performance.now() - bodyStart);
+      upstreamBytes[stage] = (upstreamBytes[stage] ?? 0) + decoded.bytes;
+      if (subscription) { completeOnce(stage); return raw; }
       const jsonStart = performance.now();
       let value;
       try { value = JSON.parse(raw); } catch { fail('upstream_invalid_json'); }
       if (!object(value) || value.success === false || value.status === false) fail('upstream_rejected_request');
-      timings[stage + '_json_wall_ms'] = performance.now() - jsonStart;
-      completed.push(stage);
+      timings[stage + '_json_wall_ms'] = (timings[stage + '_json_wall_ms'] ?? 0) + (performance.now() - jsonStart);
+      completeOnce(stage);
       return value.data;
     } catch (error) {
       if (error instanceof SafeError) fail(`${error.message}_stage_${stage}`);
       fail(`${controller.signal.aborted ? 'upstream_timeout' : 'upstream_network_or_tls_error'}_stage_${stage}`);
-    } finally { clearTimeout(timer); timings[stage + '_wall_ms'] = performance.now() - start; }
+    } finally { clearTimeout(timer); timings[stage + '_wall_ms'] = (timings[stage + '_wall_ms'] ?? 0) + (performance.now() - start); }
   }
   try {
     const login = await read('login', config.api + '/api/v1/passport/auth/login', {
       body: { email: env.PROVIDER_EMAIL, password: env.PROVIDER_PASSWORD },
     });
     if (!object(login) || typeof login.auth_data !== 'string') fail('login_missing_authorization');
-    const info = await read('subscription_info', config.api + '/api/v1/user/getSubscribe', { auth: login.auth_data });
+    subscribeAttempts = 1;
+    let info = await read('subscription_info', config.api + '/api/v1/user/getSubscribe', { auth: login.auth_data });
     const nodes = await read('node_list', config.api + '/api/v1/user/server/fetch', { auth: login.auth_data });
     if (!object(info)) fail('invalid_subscription_info');
-    activeStage = 'subscription_url_validation';
-    const downloadUrl = subscriptionUrl(info.subscribe_url, config, target => { subscriptionTarget = target; },
-      rejected => { rejectedHost = rejected; });
-    completed.push('subscription_url_validation');
-    const raw = await read('subscription_download', downloadUrl, { subscription: true });
+
+    // Rotating upstream subscribe pools occasionally return a bare IP / custom port
+    // (e.g. http://IP:3690) that Cloudflare Workers blocks locally with HTTP 403.
+    // On download 403, re-poll getSubscribe reusing the same auth_data (no extra
+    // login or node_list fetch, and never re-requesting an already-403 URL).
+    const failedDownloadUrls = new Set();
+    let raw;
+    while (true) {
+      activeStage = 'subscription_url_validation';
+      subscriptionTarget = undefined;
+      const downloadUrl = subscriptionUrl(info.subscribe_url, config, target => { subscriptionTarget = target; },
+        rejected => { rejectedHost = rejected; });
+      completeOnce('subscription_url_validation');
+
+      if (!failedDownloadUrls.has(downloadUrl)) {
+        try {
+          raw = await read('subscription_download', downloadUrl, { subscription: true });
+          break;
+        } catch (error) {
+          if (!(error instanceof SafeError)
+            || error.message !== 'upstream_http_403_stage_subscription_download'
+            || subscribeAttempts >= MAX_SUBSCRIBE_ATTEMPTS) {
+            throw error;
+          }
+          failedDownloadUrls.add(downloadUrl);
+        }
+      } else if (subscribeAttempts >= MAX_SUBSCRIBE_ATTEMPTS) {
+        activeStage = 'subscription_download';
+        fail('upstream_http_403_stage_subscription_download');
+      }
+
+      subscribeAttempts++;
+      info = await read('subscription_info', config.api + '/api/v1/user/getSubscribe', { auth: login.auth_data });
+      if (!object(info)) fail('invalid_subscription_info');
+    }
     inputBytes = upstreamBytes.subscription_download;
     if (mode === 'download') return { diagnostics: snapshot() };
     activeStage = 'yaml_parse';

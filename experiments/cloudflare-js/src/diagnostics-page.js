@@ -59,7 +59,9 @@ export const CLIENT_JS = String.raw`(function diagnosticClient() {
     if (['trailing-rules', 'strict'].includes(value.yaml_parse_path)) out.yaml_parse_path = value.yaml_parse_path;
     if (stages.includes(value.active_stage)) out.active_stage = value.active_stage;
     out.completed_stages = Array.isArray(value.completed_stages) ? value.completed_stages.filter(s => stages.includes(s)).slice(0, 8) : [];
-    for (const key of ['input_bytes', 'output_bytes']) if (n(value[key]) !== undefined) out[key] = value[key];
+    for (const key of ['input_bytes', 'output_bytes', 'subscription_info_attempts']) {
+      if (n(value[key]) !== undefined) out[key] = value[key];
+    }
     out.stages = {}; out.timings = {}; out.upstream_bytes = {};
     for (const stage of stages) {
       if (n(value.stages?.[stage]) !== undefined) out.stages[stage] = value.stages[stage];

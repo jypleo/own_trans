@@ -667,3 +667,55 @@ for (const status of [301, 302, 307, 308]) {
     assert.equal(calls[3].options.redirect, 'manual');
   });
 }
+
+test('download 403 on rotating bare-IP target re-polls getSubscribe without re-login or duplicate 403 downloads', async () => {
+  const pool = [
+    'http://139.162.80.238:3690/sub?token=SUB_SECRET',
+    'http://139.162.80.238:3690/sub?token=SUB_SECRET',
+    'https://wm1855.999631.xyz/sub?token=SUB_SECRET',
+  ];
+  let subIdx = 0;
+  const calls = [];
+  const worker = createWorker(fakeFetch(calls, url => {
+    if (url.endsWith('/getSubscribe')) {
+      const pick = pool[Math.min(subIdx++, pool.length - 1)];
+      return Response.json({ data: { uuid: UUID, subscribe_url: pick } });
+    }
+    if (url.startsWith('http://139.162.80.238:3690/')) return new Response('error code: 1003', { status: 403 });
+    return null;
+  }), null);
+
+  const response = await worker.fetch(req('/probe', env.SUBSCRIPTION_TOKEN, 'POST'), automaticEnv());
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.ok, true);
+  assert.equal(data.subscription_info_attempts, 3);
+  assert.deepEqual(data.subscription_target, { scheme: 'https', hostname: 'wm1855.999631.xyz', port: 443 });
+  assert.equal(calls.filter(c => c.url.endsWith('/login')).length, 1, 'must never re-login');
+  assert.equal(calls.filter(c => c.url.endsWith('/fetch')).length, 1, 'must not re-fetch node_list');
+  assert.equal(calls.filter(c => c.url.endsWith('/getSubscribe')).length, 3);
+  assert.equal(calls.filter(c => c.url.startsWith('http://139.162.80.238:3690/')).length, 1, 'must skip known-403 URL');
+  assert.equal(calls.filter(c => c.url.startsWith('https://wm1855.999631.xyz/')).length, 1);
+});
+
+test('download 403 stops cleanly after bounded getSubscribe retries when all targets return 403', async () => {
+  const calls = [];
+  const worker = createWorker(fakeFetch(calls, url => {
+    if (url.endsWith('/getSubscribe')) {
+      return Response.json({ data: { uuid: UUID, subscribe_url: 'http://139.162.80.238:3690/sub?token=SUB_SECRET' } });
+    }
+    if (url.startsWith('http://139.162.80.238:3690/')) return new Response('error code: 1003', { status: 403 });
+    return null;
+  }), null);
+
+  const response = await worker.fetch(req('/probe', env.SUBSCRIPTION_TOKEN, 'POST'), automaticEnv());
+  assert.equal(response.status, 503);
+  const data = await response.json();
+  assert.equal(data.error, 'upstream_http_403_stage_subscription_download');
+  assert.equal(data.diagnostics.subscription_info_attempts, 5);
+  assert.equal(data.diagnostics.stages.subscription_download, 403);
+  assert.equal(calls.filter(c => c.url.endsWith('/login')).length, 1);
+  assert.equal(calls.filter(c => c.url.endsWith('/getSubscribe')).length, 5);
+  assert.equal(calls.filter(c => c.url.startsWith('http://139.162.80.238:3690/')).length, 1);
+  assert.ok(!JSON.stringify(data).includes('SUB_SECRET'));
+});

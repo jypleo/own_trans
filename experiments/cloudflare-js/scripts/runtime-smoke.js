@@ -124,8 +124,9 @@ try {
   console.log('workerd redacted URL diagnosis OK');
 } finally { await mf.dispose(); }
 
-// Verify default-enabled short-lived edge cache (caches.default, default 180s) inside real workerd runtime.
-let cachedCalls = 0;
+// Verify default-enabled short-lived edge cache (caches.default, default 180s) inside real workerd runtime,
+// plus automatic getSubscribe re-polling when a rotating bare-IP target returns Cloudflare 403.
+let cachedCalls = 0, subscribePolls = 0;
 const cachedMf = new Miniflare(convertV4MiniflareOptions({
   modules: true,
   scriptPath: fileURLToPath(new URL('../dist/worker.js', import.meta.url)),
@@ -139,8 +140,15 @@ const cachedMf = new Miniflare(convertV4MiniflareOptions({
     cachedCalls++;
     const url = new URL(request.url);
     if (url.pathname.endsWith('/login')) return Response.json({ data: { auth_data: 'Bearer SYNTHETIC_AUTH' } });
-    if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixtures[0].uuid, subscribe_url: 'https://93.184.216.34:8443/sub?token=synthetic' } });
+    if (url.pathname.endsWith('/getSubscribe')) {
+      subscribePolls++;
+      const target = subscribePolls === 1
+        ? 'http://139.162.80.238:3690/sub?token=synthetic'
+        : 'https://wm1855.999631.xyz/sub?token=synthetic';
+      return Response.json({ data: { uuid: fixtures[0].uuid, subscribe_url: target } });
+    }
     if (url.pathname.endsWith('/fetch')) return Response.json({ data: fixtures[0].nodes });
+    if (url.hostname === '139.162.80.238') return new Response('error code: 1003', { status: 403 });
     return new Response(stringify(fixtures[0].official));
   },
 }));
@@ -152,13 +160,14 @@ try {
   assert.equal(miss.headers.get('X-Subscription-Source'), 'live');
   assert.equal(miss.headers.get('Cache-Control'), 'no-store, private');
   const firstYaml = await miss.text();
-  assert.equal(cachedCalls, 4);
+  // 1 login + 1 getSubscribe (bare IP) + 1 fetch + 1 403 download + 1 re-polled getSubscribe + 1 200 download = 6
+  assert.equal(cachedCalls, 6);
   const hit = await cachedMf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
   assert.equal(hit.status, 200);
   assert.equal(hit.headers.get('X-Subscription-Source'), 'edge-cache');
   assert.equal(hit.headers.get('Cache-Control'), 'no-store, private');
   assert.equal(await hit.text(), firstYaml);
-  assert.equal(cachedCalls, 4);
+  assert.equal(cachedCalls, 6);
 
   // Lowering CACHE_TTL_SECONDS invalidates the previous longer-TTL cache entry in workerd.
   await cachedMf.setOptions(convertV4MiniflareOptions({
@@ -174,7 +183,7 @@ try {
       cachedCalls++;
       const url = new URL(request.url);
       if (url.pathname.endsWith('/login')) return Response.json({ data: { auth_data: 'Bearer SYNTHETIC_AUTH' } });
-      if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixtures[0].uuid, subscribe_url: 'https://93.184.216.34:8443/sub?token=synthetic' } });
+      if (url.pathname.endsWith('/getSubscribe')) return Response.json({ data: { uuid: fixtures[0].uuid, subscribe_url: 'https://wm1855.999631.xyz/sub?token=synthetic' } });
       if (url.pathname.endsWith('/fetch')) return Response.json({ data: fixtures[0].nodes });
       return new Response(stringify(fixtures[0].official));
     },
@@ -182,7 +191,7 @@ try {
   const shortened = await cachedMf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
   assert.equal(shortened.status, 200);
   assert.equal(shortened.headers.get('X-Subscription-Source'), 'live');
-  assert.equal(cachedCalls, 8);
-  console.log('workerd caches.default short-lived edge cache & TTL fingerprint OK');
+  assert.equal(cachedCalls, 10);
+  console.log('workerd caches.default short-lived edge cache, 403 re-poll & TTL fingerprint OK');
   console.log('workerd live-route smoke passed; zero external upstream requests');
 } finally { await cachedMf.dispose(); }
