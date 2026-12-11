@@ -4,7 +4,7 @@ import copy
 import ipaddress
 
 from .errors import ConfigError
-from .vless import parse_vless
+from .share_links import parse_share_link
 
 BUILTINS = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"}
 RULE_TYPES = {
@@ -165,11 +165,13 @@ def compose(base, nodes_file, rules_file):
         raise ConfigError("unknown_extra_rules_key")
     result = copy.deepcopy(base)
     policies = validate_config(result)
-    links = string_list(nodes_file.get("links", []))
+    links = nodes_file.get("links", [])
+    if not isinstance(links, list):
+        raise ConfigError("invalid_extra_links_list")
     extra = []
     for index, link in enumerate(links, 1):
         try:
-            node = parse_vless(link)
+            node = parse_share_link(link)
         except ConfigError as error:
             raise ConfigError(f"extra_nodes_item_{index}:{error}") from None
         if node["name"] in policies:

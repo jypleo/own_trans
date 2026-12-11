@@ -64,6 +64,39 @@ def initialize_config(directory, *, owner=None):
     return created
 
 
+def repair_config_permissions(directory):
+    """Repair only the dedicated mount root and our two regular, unshared files.
+
+    Temporarily own each inode as root to chmod without CAP_FOWNER, then assign
+    it to the service. No traversal, symlink following, or content changes.
+    """
+    if os.getuid() != 0:
+        return
+
+    def assign(fd, mode):
+        os.fchown(fd, 0, -1)
+        os.fchmod(fd, mode)
+        os.fchown(fd, APP_UID, APP_GID)
+
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            assign(fd, stat.S_IMODE(os.fstat(fd).st_mode) | 0o700)
+            for name in DEFAULT_FILES:
+                file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                try:
+                    info = os.fstat(file_fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ConfigError("config_permission_repair_requires_unshared_regular_file")
+                    assign(file_fd, 0o600)
+                finally:
+                    os.close(file_fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise ConfigError("config_permission_repair_failed_check_mount_or_nas_acl") from None
+
+
 def drop_privileges():
     if os.getuid() == 0:
         # setuid clears effective/permitted capabilities; exec keeps the process non-root.
@@ -97,6 +130,7 @@ def main():
         if created:
             # Only known default filenames; no mounted content or credentials.
             log.info("config_initialized files=%s", ",".join(created))
+        repair_config_permissions(settings.config_dir)
         drop_privileges()
         verify_readable(settings.config_dir)
     except ConfigError as error:

@@ -120,6 +120,7 @@ def test_bootstrap_initializes_verifies_then_executes_service(settings, monkeypa
     monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: settings))
     monkeypatch.setattr(bootstrap.os, "getuid", lambda: 10001)
     order = []
+    monkeypatch.setattr(bootstrap, "repair_config_permissions", lambda directory: order.append("repair"))
     monkeypatch.setattr(bootstrap, "drop_privileges", lambda: order.append("drop"))
     verify = bootstrap.verify_readable
 
@@ -130,5 +131,60 @@ def test_bootstrap_initializes_verifies_then_executes_service(settings, monkeypa
     monkeypatch.setattr(bootstrap, "verify_readable", verify_with_order)
     monkeypatch.setattr(bootstrap.os, "execv", lambda exe, args: order.append((exe, args)))
     bootstrap.main()
-    assert order == ["drop", "verify", (sys.executable, [sys.executable, "-m", "own_trans"])]
+    assert order == ["repair", "drop", "verify", (sys.executable, [sys.executable, "-m", "own_trans"])]
     assert set(p.name for p in settings.config_dir.iterdir()) == set(bootstrap.DEFAULT_FILES)
+
+
+def test_permission_repair_scoped_and_preserves_contents(tmp_path, monkeypatch):
+    bootstrap.initialize_config(tmp_path)
+    unrelated = tmp_path / "private.env"
+    unrelated.write_text("DO_NOT_TOUCH")
+    (tmp_path / "extra-rules.yaml").write_text("rules: []\n# preserved\n")
+    chmods, chowns = [], []
+    monkeypatch.setattr(bootstrap.os, "getuid", lambda: 0)
+    monkeypatch.setattr(bootstrap.os, "fchown", lambda fd, uid, gid: chowns.append((uid, gid)))
+    monkeypatch.setattr(bootstrap.os, "fchmod", lambda fd, mode: chmods.append(mode))
+    bootstrap.repair_config_permissions(tmp_path)
+    assert chmods == [0o700, 0o600, 0o600]
+    assert chowns == [(0, -1), (10001, 10001)] * 3
+    assert unrelated.read_text() == "DO_NOT_TOUCH"
+    assert (tmp_path / "extra-rules.yaml").read_text() == "rules: []\n# preserved\n"
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory", "fifo"])
+def test_permission_repair_rejects_unsafe_files(tmp_path, monkeypatch, kind):
+    bootstrap.initialize_config(tmp_path)
+    path = tmp_path / "extra-nodes.yaml"
+    path.unlink()
+    target = tmp_path / "private"
+    target.write_text("UNCHANGED")
+    if kind == "symlink":
+        path.symlink_to(target)
+    elif kind == "hardlink":
+        os.link(target, path)
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        os.mkfifo(path)
+    monkeypatch.setattr(bootstrap.os, "getuid", lambda: 0)
+    monkeypatch.setattr(bootstrap.os, "fchown", Mock())
+    monkeypatch.setattr(bootstrap.os, "fchmod", Mock())
+    with pytest.raises(ConfigError):
+        bootstrap.repair_config_permissions(tmp_path)
+    assert target.read_text() == "UNCHANGED"
+
+
+def test_permission_repair_nonroot_is_noop(tmp_path, monkeypatch):
+    monkeypatch.setattr(bootstrap.os, "getuid", lambda: 10001)
+    change = Mock()
+    monkeypatch.setattr(bootstrap.os, "fchown", change)
+    bootstrap.repair_config_permissions(tmp_path)
+    change.assert_not_called()
+
+
+def test_permission_repair_errors_redacted(tmp_path, monkeypatch):
+    monkeypatch.setattr(bootstrap.os, "getuid", lambda: 0)
+    monkeypatch.setattr(bootstrap.os, "fchown", Mock(side_effect=PermissionError("SECRET")))
+    with pytest.raises(ConfigError, match="config_permission_repair_failed") as error:
+        bootstrap.repair_config_permissions(tmp_path)
+    assert "SECRET" not in str(error.value)

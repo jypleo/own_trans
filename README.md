@@ -79,7 +79,7 @@ SUBSCRIPTION_ALLOWED_HOSTS=subscription.provider.example
 
 密码包含 `$`、`#` 等字符时，用 Compose dotenv 的**单引号**字面值语法，避免变量插值；特殊引号按 Compose 的转义规则处理。不把真实 `.env` 上传仓库。
 
-无需手动创建目录下的 YAML 文件。Compose 创建挂载目录后，容器启动时补齐缺失文件，已有文件内容、所有权和权限不变。新文件为 `10001:10001` 所有，权限 `600`；在宿主机编辑时可能需要 `sudo`。
+无需手动创建目录下的 YAML 文件。Compose 创建挂载目录后，容器启动时补齐缺失文件，已有文件内容不变。启动器会将专用挂载目录及两个配置文件归属调整为 `10001:10001`，给目录所有者补齐访问权限，并将两个文件权限设为 `600`；不递归修改其他文件。新文件为 `10001:10001` 所有，权限 `600`；在宿主机编辑时可能需要 `sudo`。
 
 ```bash
 docker compose pull
@@ -98,9 +98,13 @@ cap_add:
   - SETGID
 ```
 
-启动器短暂以 root 创建文件，随后清空附加组并降至 UID/GID `10001:10001`，服务不以 root 运行，Linux 下有效 capabilities 清零。配置目录需要可写挂载，根文件系统仍可保持只读。不要在旧版 `USER 10001` 或自定义 `user:` 覆盖下期待初始化有 root 权限；自定义非 root 启动仅适用于已授予该用户目录写入权限的情况。
+启动器短暂以 root 创建文件并修复挂载目录及两个文件的权限，随后清空附加组并降至 UID/GID `10001:10001`，服务不以 root 运行，Linux 下有效 capabilities 清零。配置目录需要可写挂载，根文件系统仍可保持只读。不要在旧版 `USER 10001` 或自定义 `user:` 覆盖下期待初始化有 root 权限；自定义非 root 启动仅适用于已授予该用户目录写入权限的情况。
 
-初始化不会替已有文件修改权限或绕过群晖 ACL。已有文件若不可读，会在启动时报 `config_files_unreadable_by_application_user`，需要由管理员调整权限；只读挂载缺文件时报 `config_initialization_requires_writable_mount`。不要同时运行多个容器共享修改配置目录。
+**不需要在 Compose 注入 `chown` / `chmod` 命令。** 从临时修复方案迁移时，删除自定义 `entrypoint` 和 `command`，恢复镜像默认入口；额外添加的 `FOWNER` 权限也可删除，仍仅需上述四项 capability。请挂载本服务专用目录，不要挂载整个共享文件夹。
+
+权限修复只处理目录本身及两个普通配置文件，不递归、不修改内容；拒绝配置文件的符号链接、硬链接及特殊文件。重启会再次修复宿主机编辑器造成的归属变化。自定义非 root 启动不执行权限修复。
+
+群晖 ACL、NFS root-squash 或只读挂载可能禁止容器修改权限，这种情况无法保证自动解决。启动日志 `config_permission_repair_failed_check_mount_or_nas_acl` 表示需要在 NAS 文件管理界面调整专用目录权限；修复后普通用户仍不可读则报 `config_files_unreadable_by_application_user`。只读挂载缺文件时报 `config_initialization_requires_writable_mount`。不要同时运行多个容器共享修改配置目录。
 
 容器默认绑定宿主机 **`127.0.0.1:8080`**。宿主机上的反向代理将该域名转发到 `http://127.0.0.1:8080`。
 
@@ -115,13 +119,16 @@ docker compose up -d
 
 不要把 `.env`、`config/`、真实订阅或节点链接提交到 GitHub，均已默认忽略。
 
-## 3. 额外 VLESS 节点
+## 3. 额外节点（VLESS / Hysteria2）
 
 编辑 `config/extra-nodes.yaml`，链接需加引号：
 
 ```yaml
 links:
-  - "vless://实际UUID@你的服务器:443?type=tcp&security=tls&sni=你的域名#我的VLESS"
+  - name: "我的 VLESS"
+    link: "vless://实际UUID@你的服务器:443?type=tcp&security=tls&sni=你的域名#原名称"
+  - name: "我的 HY2"
+    link: "hysteria2://实际密码@你的服务器:443/?sni=你的域名#原名称"
 
 target-groups:
   - "🚀 节点选择"
@@ -129,9 +136,9 @@ target-groups:
 proxy-groups: []
 ```
 
-空节点列表写为 `links: []`。文件缺失时会在下次容器启动自动补齐；运行过程中删除文件不会立即重新初始化，此时会保留此前有效配置并报告读取失败。节点名称采用分享链接 `#` 后 URL 解码的名称，没有名称时按服务器和端口生成。重名时停止发布新结果，而不是静默覆盖。
+空节点列表写为 `links: []`。文件缺失时会在下次容器启动自动补齐；运行过程中删除文件不会立即重新初始化，此时会保留此前有效配置并报告读取失败。`links` 支持混用纯字符串链接和 `{name, link}` 对象。对象中的 `name` 优先于链接名称，策略组和规则引用也使用此名称；名称不可为空、超过 256 字符或包含控制字符。纯字符串链接沿用 `#` 后 URL 解码的名称，没有名称时按服务器和端口生成。重名时停止发布新结果，而不是静默覆盖。
 
-支持：
+VLESS 支持：
 
 - TCP、WebSocket、gRPC（gun 模式）、HTTP 传输。
 - 普通 TLS、Reality、`xtls-rprx-vision`，以及 SNI、客户端指纹、ALPN 等受支持参数。
@@ -139,6 +146,16 @@ proxy-groups: []
 - 分享链接明确设置 `allowInsecure=1` 时保留其含义；不自动关闭证书校验。Reality 必须有合法公钥及 SNI。
 
 **不支持的参数会报错而不是丢弃**，例如 xhttp、非 none 加密、TCP HTTP 伪装、Reality spiderX、gRPC multi。接口或协议发生变化需要适配；不保证任意来源的 VLESS 链接都兼容。
+
+Hysteria2 支持：
+
+- `hysteria2://` 和 `hy2://`；未写端口时使用 443，支持 IPv6、端口列表和范围（如 `443,5000-6000`）。
+- URI 用户信息映射为 `password`，包括 URL 编码的密码及 `username:password` 格式。
+- `sni`、`insecure=0/1`（兼容 `true/false` 和 `allowInsecure`）、`alpn`、`pinSHA256`（映射为证书 `fingerprint`）。默认保持证书校验，不自动放宽。
+- `obfs=salamander` 与 `obfs-password`。
+- 未支持的参数（例如 ECH）、重复参数、无效端口或混淆参数会拒绝本次合并，不静默丢弃。
+
+格式依据：[Hysteria2 URI 规范](https://v2.hysteria.network/docs/developers/URI-Scheme/) 和 [Mihomo Hysteria2 配置](https://wiki.metacubex.one/en/config/proxies/hysteria2/)。参数转换测试不代表已验证实际节点连通性。
 
 `target-groups` 必须指向已有或本文件新建的 `select` 策略组。默认 `🚀 节点选择`；若官方订阅组名不同，按实际组名填写。
 

@@ -1,7 +1,10 @@
-# Paste quoted VLESS share links here; missing files are initialized at container startup, [] means empty.
+# Paste quoted VLESS / Hysteria2 share links here; missing files are initialized at container startup, [] means empty.
 links: []
 # links:
 #   - "vless://YOUR-UUID@YOUR-HOST:443?type=tcp&security=tls&sni=YOUR-HOST#MyNode"
+# Or assign an explicit display name (overrides the link fragment):
+#   - name: "My HY2"
+#     link: "hysteria2://YOUR-PASSWORD@YOUR-HOST:443/?sni=YOUR-HOST#OriginalName"
 target-groups:
   - "🚀 节点选择"
 # Optional: add a group (must specify type), or append members to an existing group.
