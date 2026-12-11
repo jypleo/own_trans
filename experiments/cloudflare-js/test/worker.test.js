@@ -33,6 +33,7 @@ test('live subscription adds missing nodes and preserves DNS, rules and official
   const worker = createWorker(fakeFetch(calls));
   const response = await worker.fetch(req(), env);
   assert.equal(response.status, 200);
+  assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v2');
   const value = parse(await response.text());
   assert.equal(value.proxies.length, 2);
   assert.deepEqual(value.proxies[0], base().proxies[0]);
@@ -160,3 +161,69 @@ for (const fixture of fixtures) {
     assert.deepEqual(report, fixture.report);
   });
 }
+
+// Strict boundaries must survive the faster event-based parser and YAML writer.
+for (const input of [
+  'outer: {nested: {a: 1, a: 2}}',
+  'a: &unused value',
+  'outer: {1: value}',
+  '? [a, b]\n: value',
+  'a: 1\n---\nb: 2',
+  'a: !!binary SGVsbG8=',
+  '%YAML 1.3\n---\na: 1',
+  'outer: ' + '['.repeat(101) + '0' + ']'.repeat(101),
+]) {
+  test('parser retains strict boundaries: ' + input.slice(0, 40), () => {
+    assert.throws(() => parseYaml(input), SafeError);
+  });
+}
+
+test('YAML round trip preserves scalar types, rules, Unicode and dangerous-looking strings', () => {
+  const value = base();
+  value.rules = ['MATCH,DIRECT', 'DOMAIN,x.example,DIRECT # literal', 'a: b',
+    'line\nbreak', 'quote" slash\\ tab\t', 'null', 'true', '001', '中文 😀', '\u0085\u2028\u2029'];
+  value.dns.extra = { literal: '001', enabled: false, nil: null, count: 5, ratio: 1.5, empty: '' };
+  value['proxy-providers'] = { custom: { type: 'http', url: 'https://provider.example/a?x=1&y=2' } };
+  const encoded = serialize(value);
+  assert.deepEqual(parse(encoded), value);
+  assert.deepEqual(parseYaml(encoded), value);
+  assert.ok(!encoded.includes('&ref_'));
+});
+
+test('parser preserves own prototype-looking keys without prototype pollution', () => {
+  const value = parseYaml('__proto__: {polluted: true}\nconstructor: value\ntoString: literal');
+  assert.equal(Object.hasOwn(value, '__proto__'), true);
+  assert.equal(value.__proto__.polluted, true);
+  assert.equal({}.polluted, undefined);
+  assert.deepEqual(parse(serialize(value)), value);
+});
+
+test('parse and output byte limits remain enforced', () => {
+  assert.throws(() => parseYaml('a: ' + 'x'.repeat(512 * 1024)), { message: 'experiment_yaml_too_large' });
+  assert.throws(() => serialize({ rules: ['x'.repeat(1024 * 1024)] }), { message: 'experiment_output_too_large' });
+});
+
+test('fast rule output is escaped YAML and retains empty and long rule arrays', () => {
+  for (const rules of [[], ['MATCH,DIRECT'], Array.from({ length: 2001 }, (_, i) => `DOMAIN,x-${i}.example,DIRECT`)]) {
+    const config = { ...base(), rules };
+    const raw = serialize(config);
+    assert.deepEqual(parse(raw), config);
+    assert.deepEqual(parseYaml(raw), config);
+    if (rules.length) assert.match(raw, /rules:\n  - "/);
+  }
+});
+
+test('cross-parser configuration parity for quoted strings, block text, flow maps and scalar types', () => {
+  const input = `proxies: []
+proxy-groups: []
+rules:
+  - DOMAIN-SUFFIX,example.com,DIRECT
+  - 'DOMAIN,x.example,DIRECT # literal'
+dns: {enable: true, ipv6: false, port: 53, nameserver: [1.1.1.1]}
+quoted: {yes: "yes", on: 'on', leading: '0123', nil: null, off: false}
+text: |
+  first line
+  中文 second line
+`;
+  assert.deepEqual(parseYaml(input), parse(input));
+});

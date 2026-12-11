@@ -128,7 +128,7 @@ export async function generate(env, config, fetcher = fetch) {
   start = performance.now();
   const yaml = serialize(full);
   timings.yaml_serialize_wall_ms = performance.now() - start;
-  return { yaml, diagnostics: { report, stages, timings, input_bytes: Buffer.byteLength(raw),
+  return { yaml, diagnostics: { engine: 'event-yaml-v2', report, stages, timings, input_bytes: Buffer.byteLength(raw),
     output_bytes: Buffer.byteLength(yaml), timing_note: 'wall-clock durations, NOT Cloudflare billed CPU time' } };
 }
 
@@ -147,7 +147,7 @@ export function createWorker(fetcher = fetch) {
         if (url.pathname === '/probe') return json({ ok: true, ...result.diagnostics });
         return new Response(result.yaml, { headers: { ...SECURITY, 'Content-Type': 'application/yaml; charset=utf-8',
           'Content-Disposition': 'inline; filename="subscription.yaml"', 'X-Subscription-Source': 'live',
-          'X-Experiment-Added-Nodes': String(result.diagnostics.report.added) } });
+          'X-Experiment-Engine': 'event-yaml-v2', 'X-Experiment-Added-Nodes': String(result.diagnostics.report.added) } });
       } catch (error) {
         // Never log exception messages, URLs, headers, credentials or YAML.
         return json({ error: error instanceof SafeError ? error.message : 'internal_error' }, 503);

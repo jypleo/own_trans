@@ -1,6 +1,18 @@
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
-import { parseDocument, stringify, visit } from 'yaml';
+import {
+  CORE_SCHEMA, defineMappingTag, mapTag, parseEvents, constructFromEvents, dump, EVENT_DOCUMENT,
+} from 'js-yaml';
+
+// Construct directly from parser events: avoid a second, fully populated YAML AST.
+// The default object map coerces numeric keys; explicitly keep our stricter contract.
+const STRICT_SCHEMA = CORE_SCHEMA.withTags(defineMappingTag(mapTag.tagName, {
+  ...mapTag,
+  addPair(container, key, value) {
+    if (typeof key !== 'string') fail('yaml_non_string_key');
+    return mapTag.addPair(container, key, value);
+  },
+}));
 
 export class SafeError extends Error {}
 export const fail = code => { throw new SafeError(code); };
@@ -19,14 +31,22 @@ export function flag(value, fallback = false) {
 export function parseYaml(raw) {
   if (Buffer.byteLength(raw) > 512 * 1024) fail('experiment_yaml_too_large');
   try {
-    const document = parseDocument(raw, { schema: 'core', uniqueKeys: true, strict: true });
-    if (document.errors.length || document.warnings.length) fail('invalid_yaml');
-    visit(document, {
-      Node(_, node) { if (node.anchor) fail('yaml_anchors_not_supported'); },
-      Alias() { fail('yaml_anchors_not_supported'); },
-      Pair(_, pair) { if (typeof pair.key?.value !== 'string') fail('yaml_non_string_key'); },
+    const events = parseEvents(raw, { maxDepth: 100 });
+    let documents = 0;
+    for (const event of events) {
+      if (event.anchorStart >= 0) fail('yaml_anchors_not_supported');
+      if (event.type === EVENT_DOCUMENT) {
+        documents++;
+        // Do not silently accept unsupported version directives.
+        for (const directive of event.directives) {
+          if (directive.kind === 'yaml' && !['1.1', '1.2'].includes(directive.version)) fail('invalid_yaml');
+        }
+      }
+    }
+    if (documents !== 1) fail('invalid_yaml');
+    const [value] = constructFromEvents(events, {
+      source: raw, schema: STRICT_SCHEMA, maxAliases: 0, json: false,
     });
-    const value = document.toJS({ maxAliasCount: 0 });
     if (!object(value)) fail('yaml_root_must_be_mapping');
     return value;
   } catch (error) {
@@ -173,7 +193,19 @@ export function directDefaults(groups) {
 }
 
 export function serialize(config) {
-  const yaml = stringify(config, { aliasDuplicateObjects: false, lineWidth: 0 });
+  const options = { schema: CORE_SCHEMA, noRefs: true, lineWidth: -1 };
+  let yaml;
+  if (object(config) && Array.isArray(config.rules) && config.rules.every(r => typeof r === 'string')) {
+    // Rules are already validated strings. JSON double-quoted scalars are valid
+    // YAML 1.2; use native escaping instead of building YAML nodes per rule.
+    const { rules, ...rest } = config;
+    const quote = r => JSON.stringify(r).replace(/[\u0085\u2028\u2029]/g,
+      ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
+    yaml = (Object.keys(rest).length ? dump(rest, options) : '')
+      + (rules.length ? 'rules:\n' + rules.map(r => '  - ' + quote(r) + '\n').join('') : 'rules: []\n');
+  } else {
+    yaml = dump(config, options);
+  }
   if (Buffer.byteLength(yaml) > 1024 * 1024) fail('experiment_output_too_large');
   return yaml;
 }

@@ -6,6 +6,11 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { parse, stringify } from 'yaml';
 
 const fixtures = JSON.parse(readFileSync(new URL('../test/parity.json', import.meta.url), 'utf8'));
+const large = structuredClone(fixtures[0]);
+large.name = '2001-rules';
+large.official.rules = [...Array.from({ length: 2000 }, (_, i) => `DOMAIN-SUFFIX,site-${i}.example,DIRECT`), 'MATCH,DIRECT'];
+large.expected.rules = large.official.rules;
+const workloads = [...fixtures, large];
 let fixture = fixtures[0], calls = 0;
 const token = 'synthetic-token-at-least-32-characters';
 const mf = new Miniflare(convertV4MiniflareOptions({
@@ -31,14 +36,15 @@ try {
   assert.equal((await mf.dispatchFetch('https://worker.example/healthz')).status, 200);
   assert.equal((await mf.dispatchFetch('https://worker.example/subscription.yaml')).status, 401);
   assert.equal(calls, 0);
-  for (const entry of fixtures) {
+  for (const entry of workloads) {
     fixture = entry;
     const response = await mf.dispatchFetch('https://worker.example/subscription.yaml', { headers: { Authorization: 'Bearer ' + token } });
     assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(response.headers.get('X-Experiment-Engine'), 'event-yaml-v2');
     assert.deepEqual(parse(await response.text()), fixture.expected);
     console.log('workerd parity OK:', entry.name);
   }
-  assert.equal(calls, fixtures.length * 4);
+  assert.equal(calls, workloads.length * 4);
   const response = await mf.dispatchFetch('https://worker.example/probe', { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).report.added, fixture.report.added);
