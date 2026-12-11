@@ -71,12 +71,15 @@ jobs:
         shell: bash
         run: |
           mkdir -p /tmp/own-trans-config
-          cp config.example/*.yaml /tmp/own-trans-config/
+          # Start with an empty root-owned directory: bootstrap must create both files.
+          sudo chown root:root /tmp/own-trans-config
+          sudo chmod 755 /tmp/own-trans-config
           # Reserved .invalid host: no real account or provider request in CI.
           docker run -d --name own-trans-test --read-only --cap-drop ALL \
+            --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add SETUID --cap-add SETGID \
             --security-opt no-new-privileges --tmpfs /tmp \
             -p 127.0.0.1:18080:8000 \
-            -v /tmp/own-trans-config:/config:ro \
+            -v /tmp/own-trans-config:/config:rw \
             -e PROVIDER_EMAIL=test@example.invalid -e PROVIDER_PASSWORD=not-a-real-password \
             -e PROVIDER_API_BASE=https://provider.invalid \
             -e SUBSCRIPTION_ALLOWED_HOSTS=subscription.invalid \
@@ -90,7 +93,24 @@ jobs:
           curl -fsS http://127.0.0.1:18080/healthz
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/subscription.yaml)" = 401
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer ci-test-token-at-least-32-characters' http://127.0.0.1:18080/subscription.yaml)" = 503
-          docker exec own-trans-test python -c 'import os; assert os.getuid() == 10001'
+          docker exec --user 10001:10001 own-trans-test python -c '
+          from pathlib import Path
+          import os, yaml
+          assert os.getuid() == 10001
+          status = dict(line.split(":", 1) for line in Path("/proc/1/status").read_text().splitlines() if ":" in line)
+          assert all(int(uid) == 10001 for uid in status["Uid"].split())
+          assert int(status["CapEff"].strip(), 16) == 0
+          for name in ("extra-nodes.yaml", "extra-rules.yaml"):
+              assert isinstance(yaml.safe_load(Path("/config", name).read_text()), dict)
+          '
+          docker exec --user 10001:10001 own-trans-test python -c 'from pathlib import Path; Path("/config/extra-rules.yaml").write_text("rules: []\n# restart-preserve-test\n")'
+          docker restart own-trans-test
+          for n in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/healthz
+          docker exec --user 10001:10001 own-trans-test python -c 'from pathlib import Path; assert "restart-preserve-test" in Path("/config/extra-rules.yaml").read_text()'
       - name: Publish verified image
         if: github.event_name != 'pull_request'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7

@@ -1,4 +1,4 @@
-# Paste quoted VLESS share links here; both files are required, [] means empty.
+# Paste quoted VLESS share links here; missing files are initialized at container startup, [] means empty.
 links: []
 # links:
 #   - "vless://YOUR-UUID@YOUR-HOST:443?type=tcp&security=tls&sni=YOUR-HOST#MyNode"

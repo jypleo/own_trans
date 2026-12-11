@@ -16,6 +16,7 @@
 ```
 
 - API 缺失节点默认全部转换，保持官方同名节点不变；不保证所有节点可连接，不自动测速。
+- 启动时自动创建缺失的两个配置文件，已有文件保持原样；随后以 UID/GID `10001:10001` 运行服务。
 - 两个挂载文件热加载：修改后，下次**客户端更新订阅**时生效，不重启容器，不重新登录。
 - 原有 DNS、规则和其他官方设置保留；本项目不会自动加入内网或 linux.do 逻辑。
 - 后台定时刷新，失败时在期限内提供上一份有效配置；首次没有可用配置时返回 `503`。
@@ -28,7 +29,7 @@
 
 1. 安装固定版本依赖，运行 Ruff 和离线测试。
 2. 在 Linux 上构建 `linux/amd64` 镜像。
-3. 运行容器冒烟测试：非 root、只读文件系统、健康检查、鉴权、首次失败 `503`。
+3. 运行容器冒烟测试：空目录初始化、重启不覆盖文件、服务非 root 且无有效 capabilities、只读根文件系统、健康检查、鉴权、首次失败 `503`。
 4. 测试通过后发布到 **GHCR**：`ghcr.io/jypleo/own_trans`。
 
 触发方式：
@@ -55,12 +56,10 @@
 
 服务器需要 Docker + Compose，架构为 x86_64。已有反向代理的情况下，不需要在容器中配置证书。
 
-将仓库中的 `compose.yaml`、`.env.example` 和 `config.example/` 复制到服务器同一目录，或克隆仓库，然后：
+将仓库中的 `compose.yaml`、`.env.example` 复制到服务器同一目录，或克隆仓库，然后：
 
 ```bash
 cp .env.example .env
-mkdir -p config
-cp config.example/*.yaml config/
 openssl rand -hex 32  # 将结果填写为 SUBSCRIPTION_TOKEN
 chmod 600 .env
 ```
@@ -80,16 +79,28 @@ SUBSCRIPTION_ALLOWED_HOSTS=subscription.provider.example
 
 密码包含 `$`、`#` 等字符时，用 Compose dotenv 的**单引号**字面值语法，避免变量插值；特殊引号按 Compose 的转义规则处理。不把真实 `.env` 上传仓库。
 
-配置文件需要容器用户 UID/GID `10001:10001` 可读。下面保留宿主机文件所有者，授权容器组只读：
+无需手动创建目录下的 YAML 文件。Compose 创建挂载目录后，容器启动时补齐缺失文件，已有文件内容、所有权和权限不变。新文件为 `10001:10001` 所有，权限 `600`；在宿主机编辑时可能需要 `sudo`。
 
 ```bash
-sudo chgrp -R 10001 config
-chmod 750 config
-chmod 640 config/*.yaml
-
 docker compose pull
 docker compose up -d
 ```
+
+**从旧版迁移：**将挂载从 `:ro` 改为 `:rw`，保留 `cap_drop: [ALL]` 并添加以下启动权限（仓库 Compose 已更新）：
+
+```yaml
+volumes:
+  - /volume2/ssd/dockerData/wmsxwd:/config:rw
+cap_add:
+  - CHOWN
+  - DAC_OVERRIDE
+  - SETUID
+  - SETGID
+```
+
+启动器短暂以 root 创建文件，随后清空附加组并降至 UID/GID `10001:10001`，服务不以 root 运行，Linux 下有效 capabilities 清零。配置目录需要可写挂载，根文件系统仍可保持只读。不要在旧版 `USER 10001` 或自定义 `user:` 覆盖下期待初始化有 root 权限；自定义非 root 启动仅适用于已授予该用户目录写入权限的情况。
+
+初始化不会替已有文件修改权限或绕过群晖 ACL。已有文件若不可读，会在启动时报 `config_files_unreadable_by_application_user`，需要由管理员调整权限；只读挂载缺文件时报 `config_initialization_requires_writable_mount`。不要同时运行多个容器共享修改配置目录。
 
 容器默认绑定宿主机 **`127.0.0.1:8080`**。宿主机上的反向代理将该域名转发到 `http://127.0.0.1:8080`。
 
@@ -118,7 +129,7 @@ target-groups:
 proxy-groups: []
 ```
 
-空文件格式为 `links: []`，**不要删除文件**。节点名称采用分享链接 `#` 后 URL 解码的名称，没有名称时按服务器和端口生成。重名时停止发布新结果，而不是静默覆盖。
+空节点列表写为 `links: []`。文件缺失时会在下次容器启动自动补齐；运行过程中删除文件不会立即重新初始化，此时会保留此前有效配置并报告读取失败。节点名称采用分享链接 `#` 后 URL 解码的名称，没有名称时按服务器和端口生成。重名时停止发布新结果，而不是静默覆盖。
 
 支持：
 
@@ -164,7 +175,7 @@ rules:
 - `RULE-SET` 必须引用官方配置中已定义的 rule-provider。本版本不能在额外文件中新增 provider 或任意顶层配置。
 - 支持常见 DOMAIN / IP / PROCESS / 逻辑规则；这不是完整 Mihomo 语义校验器，规则表达式及协议的最终兼容性仍以客户端核心为准。
 - 直连规则不等于设置内网 DNS；当前不提供额外 DNS 合并功能。
-- 建议原子替换文件，避免保存过程中短暂读到半份文件；请挂载**整个目录**，不要单独挂载文件。
+- 建议原子替换文件，避免保存过程中短暂读到半份文件；请将**整个目录以读写方式挂载**，不要单独挂载文件。
 
 ## 5. 客户端订阅与排查
 
@@ -195,7 +206,7 @@ curl -fsS -H "Authorization: Bearer $TOKEN" https://你的域名/status
 - `subscription_host_not_allowlisted`：官方订阅下载域名改变，确认新域名后更新允许列表并重启。可以列出多个精确主机名，不支持通配符。
 - `provider_node_conversion_failed_check_protocol_and_account`：API 协议或字段变化、跨账户凭据不匹配、缺少可验证节点或目标策略组，均会停止发布。
 - `extra_nodes_item_N:...`：第 N 条分享链接有问题，错误正文不回显节点链接。
-- `mounted_file_unreadable`：检查两个文件是否存在、宿主机权限以及 `/config` 挂载。
+- `mounted_file_unreadable`：运行时文件被删除或权限改变；确认 `/config` 挂载及权限，缺文件可重启容器自动补齐。
 - `subscription_cache_expired`：上游成功数据年龄超过 `MAX_STALE_SECONDS`。
 
 应用禁用访问日志，隐藏 HTTP 客户端日志，不打印凭据和原始异常。但**反向代理、CDN、浏览器历史、监控**仍可能记录 URL Token：务必关闭此路径的完整 URI 访问日志/请求采样，禁用 CDN 缓存，并使用 HTTPS。Nginx 可对相关 location 设置 `access_log off;`，同时检查上游代理和错误日志策略。把订阅链接视为密码。

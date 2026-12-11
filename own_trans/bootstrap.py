@@ -1,0 +1,112 @@
+"""Initialize missing mounted files, then irreversibly drop to the application UID."""
+
+import errno
+import logging
+import os
+import secrets
+import stat
+from pathlib import Path
+
+from .errors import ConfigError
+
+APP_UID = 10001
+APP_GID = 10001
+DEFAULT_FILES = {
+    "extra-nodes.yaml": 'links: []\ntarget-groups:\n  - "🚀 节点选择"\nproxy-groups: []\n',
+    "extra-rules.yaml": "rules: []\n",
+}
+
+
+def initialize_config(directory, *, owner=None):
+    """Publish complete defaults with link(O_EXCL semantics); never modify existing files.
+
+    owner is only applied to newly created files. Existing content, ownership and
+    permissions stay untouched, including a file another initializer wins creating.
+    """
+    directory = Path(directory)
+    created = []
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(directory, flags)
+        try:
+            for name, text in DEFAULT_FILES.items():
+                try:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    info = None
+                if info is not None:
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ConfigError("config_file_must_be_regular")
+                    continue
+                temp = ".own-trans-init-" + secrets.token_hex(12)
+                file_fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+                try:
+                    with os.fdopen(file_fd, "wb") as output:
+                        output.write(text.encode("utf-8"))
+                        output.flush()
+                        if owner is not None:
+                            os.fchown(output.fileno(), *owner)
+                        os.fsync(output.fileno())
+                    try:
+                        os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                        created.append(name)
+                    except FileExistsError:
+                        pass
+                finally:
+                    os.unlink(temp, dir_fd=fd)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        if error.errno == errno.EROFS:
+            raise ConfigError("config_initialization_requires_writable_mount") from None
+        raise ConfigError("config_initialization_failed_check_mount_permissions") from None
+    return created
+
+
+def drop_privileges():
+    if os.getuid() == 0:
+        # setuid clears effective/permitted capabilities; exec keeps the process non-root.
+        os.setgroups([])
+        os.setgid(APP_GID)
+        os.setuid(APP_UID)
+    if os.getuid() == 0 or os.geteuid() == 0:
+        raise ConfigError("refusing_root_application_process")
+
+
+def verify_readable(directory):
+    try:
+        for name in DEFAULT_FILES:
+            with (Path(directory) / name).open("rb") as file:
+                file.read(1)
+    except OSError:
+        raise ConfigError("config_files_unreadable_by_application_user") from None
+
+
+def main():
+    import sys
+
+    from .settings import Settings
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    log = logging.getLogger("own_trans")
+    try:
+        settings = Settings.from_env()
+        owner = (APP_UID, APP_GID) if os.getuid() == 0 else None
+        created = initialize_config(settings.config_dir, owner=owner)
+        if created:
+            # Only known default filenames; no mounted content or credentials.
+            log.info("config_initialized files=%s", ",".join(created))
+        drop_privileges()
+        verify_readable(settings.config_dir)
+    except ConfigError as error:
+        log.error("startup_failed code=%s", error)
+        raise SystemExit(1) from None
+    except OSError:
+        log.error("startup_failed code=privilege_drop_failed_check_container_capabilities")
+        raise SystemExit(1) from None
+    os.execv(sys.executable, [sys.executable, "-m", "own_trans"])
+
+
+if __name__ == "__main__":
+    main()

@@ -9,9 +9,10 @@ def test_compose_contract():
     compose = yaml.safe_load((ROOT / "compose.yaml").read_text())
     service = compose["services"]["own-trans"]
     assert service["ports"] == ["127.0.0.1:8080:8000"]
-    assert "./config:/config:ro" in service["volumes"]
+    assert "./config:/config:rw" in service["volumes"]
     assert service["read_only"] is True
     assert "ALL" in service["cap_drop"]
+    assert set(service["cap_add"]) == {"CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID"}
 
 
 def test_ci_requires_tests_before_publish():
