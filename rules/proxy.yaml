@@ -3,8 +3,6 @@
 # 规则示例：
 #   - DOMAIN-SUFFIX,example.com
 #   - DOMAIN-KEYWORD,example-proxy
-payload: 
-- GEOSITE,gfw,🚀 节点选择
-- GEOSITE,gfwlist-cn,🚀 节点选择
-
-
+payload:
+  - GEOSITE,gfw
+  - GEOSITE,gfwlist-cn
