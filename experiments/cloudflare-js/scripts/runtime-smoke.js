@@ -227,5 +227,17 @@ try {
   assert.equal(parsedExtras.rules[0], 'DOMAIN-SUFFIX,smoke-custom.example,SmokeVLESS');
   assert.deepEqual(parsedExtras.proxies.slice(-3).map(p => p.name), ['SmokeVLESS', 'SmokeHY2', 'SmokeRawSS']);
   console.log('workerd caches.default, 403 re-poll, TTL fingerprint & extra nodes/rules OK');
+
+  // Verify built static rules files exist and parse as valid Mihomo classical rule-providers.
+  const manifest = JSON.parse(readFileSync(new URL('../public/rules/manifest.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.version, 1);
+  assert.ok(Array.isArray(manifest.providers) && manifest.providers.length >= 3);
+  for (const provider of manifest.providers) {
+    const content = readFileSync(new URL('../public/rules/' + provider.file, import.meta.url), 'utf8');
+    const doc = parse(content);
+    assert.ok(Array.isArray(doc.payload));
+    assert.equal(doc.payload.length, provider.count);
+  }
+  console.log('built static rules assets & manifest OK');
   console.log('workerd live-route smoke passed; zero external upstream requests');
 } finally { await cachedMf.dispose(); }

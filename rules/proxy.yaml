@@ -1,0 +1,6 @@
+# 自定义强制代理规则（classical 格式，不含策略名）
+# push 后经校验会发布到 Cloudflare Workers Static Assets: /rules/proxy.yaml
+# 规则示例：
+#   - DOMAIN-SUFFIX,example.com
+#   - DOMAIN-KEYWORD,example-proxy
+payload: []

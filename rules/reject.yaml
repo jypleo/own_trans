@@ -1,0 +1,5 @@
+# 自定义拦截/广告规则（classical 格式，不含策略名）
+# push 后经校验会发布到 Cloudflare Workers Static Assets: /rules/reject.yaml
+# 规则示例：
+#   - DOMAIN-SUFFIX,ads.example.com
+payload: []

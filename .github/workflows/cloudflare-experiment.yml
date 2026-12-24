@@ -4,10 +4,12 @@ on:
   push:
     branches: [main]
     paths:
+      - 'rules/**'
       - 'experiments/cloudflare-js/**'
       - '.github/workflows/cloudflare-experiment.yml'
   pull_request:
     paths:
+      - 'rules/**'
       - 'experiments/cloudflare-js/**'
       - '.github/workflows/cloudflare-experiment.yml'
   workflow_dispatch:

@@ -1,0 +1,7 @@
+# 自定义直连规则（classical 格式，不含策略名）
+# push 后经校验会发布到 Cloudflare Workers Static Assets: /rules/direct.yaml
+# 规则示例（请勿提交家庭/公司内网等敏感域名或私网地址）：
+#   - DOMAIN-SUFFIX,example.cn
+#   - DOMAIN-KEYWORD,example-direct
+#   - IP-CIDR,203.0.113.0/24,no-resolve
+payload: []

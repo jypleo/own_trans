@@ -15,6 +15,14 @@ const RULE_TYPES = new Set([
 ]);
 const NO_RESOLVE_TYPES = new Set(['IP-CIDR', 'IP-CIDR6', 'IP-ASN', 'GEOIP', 'RULE-SET']);
 const CIDR_TYPES = new Set(['IP-CIDR', 'IP-CIDR6', 'SRC-IP-CIDR']);
+const PROVIDER_TYPES = new Set(['http', 'file', 'inline']);
+const PROVIDER_BEHAVIORS = new Set(['domain', 'ipcidr', 'classical']);
+const PROVIDER_FORMATS = new Set(['yaml', 'text', 'mrs']);
+const OWN_RULE_PRIORITY = [
+  { key: 'reject', providerName: 'own-reject', defaultPolicy: 'REJECT' },
+  { key: 'direct', providerName: 'own-direct', defaultPolicy: 'DIRECT' },
+  { key: 'proxy', providerName: 'own-proxy', defaultPolicy: null },
+];
 
 const VLESS_ALLOWED_KEYS = new Set([
   'type', 'security', 'encryption', 'flow', 'sni', 'serverName', 'fp',
@@ -388,6 +396,98 @@ export function validateExtraRule(rule, policies, ruleProviders) {
   return kind;
 }
 
+// 校验 classical 格式 rule-provider 内的单条规则（不含策略名）
+export function validateClassicalProviderRule(rule) {
+  const parts = splitRule(rule);
+  const kind = parts[0];
+  if (!RULE_TYPES.has(kind)) fail('unsupported_provider_rule_type');
+  if (kind === 'MATCH' || kind === 'RULE-SET') fail('disallowed_provider_rule_type');
+  if (parts.at(-1) === 'no-resolve') {
+    if (!NO_RESOLVE_TYPES.has(kind)) fail('invalid_provider_rule_no_resolve');
+    parts.pop();
+  }
+  if (parts.length !== 2) fail('provider_rule_must_not_include_policy');
+  if (CIDR_TYPES.has(kind) && !isValidCidr(parts[1])) fail('invalid_provider_rule_cidr');
+  return kind;
+}
+
+// 校验 rule-provider 名称与定义，确保可安全用于 RULE-SET 与客户端拉取
+function validateProviderPath(value) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 512 || hasControl(value)) {
+    fail('invalid_rule_provider_path');
+  }
+  if (value.includes('\\') || value.split('/').includes('..')) fail('invalid_rule_provider_path');
+}
+
+function validateProviderHttpUrl(value) {
+  if (typeof value !== 'string' || !value || value.length > 2048 || /[\x00-\x20\x7f\\]/.test(value)) {
+    fail('invalid_rule_provider_url');
+  }
+  let parsed;
+  try { parsed = new URL(value); } catch { fail('invalid_rule_provider_url'); }
+  if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
+    || parsed.username || parsed.password || parsed.hash) {
+    fail('invalid_rule_provider_url');
+  }
+}
+
+export function validateRuleProvider(name, entry) {
+  if (typeof name !== 'string' || !name.trim() || name.length > 128 || hasControl(name) || name.includes(',')) {
+    fail('invalid_rule_provider_name');
+  }
+  if (!object(entry)) fail('invalid_rule_provider_object');
+  if (!PROVIDER_TYPES.has(entry.type)) fail('invalid_rule_provider_type');
+  if (!PROVIDER_BEHAVIORS.has(entry.behavior)) fail('invalid_rule_provider_behavior');
+  if (entry.format !== undefined && !PROVIDER_FORMATS.has(entry.format)) fail('invalid_rule_provider_format');
+  if (entry.interval !== undefined && (!Number.isInteger(entry.interval) || entry.interval < 60 || entry.interval > 604800)) {
+    fail('invalid_rule_provider_interval');
+  }
+  if (entry.path !== undefined) validateProviderPath(entry.path);
+  if (entry.type === 'http') {
+    validateProviderHttpUrl(entry.url);
+  } else if (entry.type === 'file') {
+    if (entry.path === undefined) fail('invalid_rule_provider_path');
+  } else if (entry.type === 'inline') {
+    stringList(entry.payload, 'invalid_rule_provider_payload');
+  }
+  return structuredClone(entry);
+}
+
+// 根据内置规则集清单与运行时配置生成自动注入的 rule-providers 与前置规则
+function resolveOwnRules(ownRulesOptions) {
+  if (!ownRulesOptions || !ownRulesOptions.enabled) return { ruleProviders: {}, rules: [], count: 0 };
+  const manifest = ownRulesOptions.manifest;
+  const providersList = Array.isArray(manifest?.providers) ? manifest.providers : [];
+  if (!providersList.length) return { ruleProviders: {}, rules: [], count: 0 };
+  const baseUrl = String(ownRulesOptions.baseUrl ?? '').replace(/\/+$/, '');
+  validateProviderHttpUrl(baseUrl);
+  const proxyPolicy = ownRulesOptions.proxyPolicy || '🚀 节点选择';
+
+  const byName = new Map(providersList.map(item => [item.name, item]));
+  const ruleProviders = {};
+  const rules = [];
+  let count = 0;
+
+  for (const spec of OWN_RULE_PRIORITY) {
+    const item = byName.get(spec.providerName);
+    if (!item || !Number.isInteger(item.count) || item.count <= 0) continue;
+    const format = item.format || 'yaml';
+    const behavior = item.behavior || 'classical';
+    const policy = spec.defaultPolicy ?? proxyPolicy;
+    ruleProviders[spec.providerName] = {
+      type: 'http',
+      behavior,
+      format,
+      url: `${baseUrl}/${item.file}`,
+      path: `./rule_provider/${spec.providerName}.${format}`,
+      interval: 86400,
+    };
+    rules.push(`RULE-SET,${spec.providerName},${policy}`);
+    count++;
+  }
+  return { ruleProviders, rules, count };
+}
+
 // 判断 YAML 环境变量是否为空或仅含注释行
 function isEffectivelyEmptyYaml(raw) {
   if (raw === undefined || raw === null) return true;
@@ -406,7 +506,7 @@ function parseBoundedExtraYaml(raw, errorCode) {
 }
 
 const EMPTY_NODES_SPEC = Object.freeze({ nodes: [], groups: [], targetGroups: null });
-const EMPTY_RULES_SPEC = Object.freeze({ rules: [] });
+const EMPTY_RULES_SPEC = Object.freeze({ rules: [], ruleProviders: Object.freeze({}) });
 
 let cachedNodesSpecEntry = null;
 let cachedRulesSpecEntry = null;
@@ -457,14 +557,24 @@ export function compileExtraNodes(rawYaml) {
   return spec;
 }
 
-// 解析并缓存 EXTRA_RULES_YAML（预去重与基础语法拆分）
+// 解析并缓存 EXTRA_RULES_YAML（支持 rules 与 rule-providers，预去重与基础语法校验）
 export function compileExtraRules(rawYaml) {
   if (isEffectivelyEmptyYaml(rawYaml)) return EMPTY_RULES_SPEC;
   if (cachedRulesSpecEntry && cachedRulesSpecEntry.raw === rawYaml) return cachedRulesSpecEntry.spec;
 
   const doc = parseBoundedExtraYaml(rawYaml, 'extra_rules_yaml_too_large');
   for (const key of Object.keys(doc)) {
-    if (key !== 'rules') fail('unknown_extra_rules_key');
+    if (key !== 'rules' && key !== 'rule-providers') fail('unknown_extra_rules_key');
+  }
+  const rawProviders = doc['rule-providers'] ?? {};
+  if (!object(rawProviders)) fail('invalid_extra_rule_providers');
+  const ruleProviders = {};
+  for (const [name, entry] of Object.entries(rawProviders)) {
+    try { ruleProviders[name] = validateRuleProvider(name, entry); }
+    catch (err) {
+      const code = err instanceof SafeError ? err.message : 'invalid_rule_provider_object';
+      fail(`extra_rule_provider_${code}`);
+    }
   }
   const rawRules = stringList(doc.rules ?? [], 'invalid_extra_rules_list');
   const seen = new Set();
@@ -473,15 +583,18 @@ export function compileExtraRules(rawYaml) {
     splitRule(r);
     if (!seen.has(r)) { seen.add(r); deduped.push(r); }
   }
-  const spec = { rules: deduped };
+  const spec = { rules: deduped, ruleProviders };
   cachedRulesSpecEntry = { raw: rawYaml, spec };
   return spec;
 }
 
-// 将预编译的自定义节点、策略组与自定义规则合并到官方完整配置中
-export function applyExtras(config, nodesSpec, rulesSpec) {
-  if (!nodesSpec.nodes.length && !nodesSpec.groups.length && !rulesSpec.rules.length) {
-    return { extra_nodes: 0, extra_rules: 0 };
+// 将预编译的自定义节点、策略组、自定义规则集与前置规则合并到官方完整配置中
+export function applyExtras(config, nodesSpec, rulesSpec, ownRulesOptions = null) {
+  const ownAdditions = resolveOwnRules(ownRulesOptions);
+  const extraProviderEntries = Object.entries(rulesSpec.ruleProviders ?? {});
+  if (!nodesSpec.nodes.length && !nodesSpec.groups.length
+    && !rulesSpec.rules.length && !extraProviderEntries.length && !ownAdditions.count) {
+    return { extra_nodes: 0, extra_rules: 0, extra_rule_providers: 0, own_rule_providers: 0 };
   }
   const policies = new Set(BUILTIN_POLICIES);
   for (const p of config.proxies) policies.add(p.name);
@@ -532,11 +645,37 @@ export function applyExtras(config, nodesSpec, rulesSpec) {
     validateConfig(config);
   }
 
-  if (rulesSpec.rules.length) {
-    const ruleProviders = object(config['rule-providers']) ? config['rule-providers'] : {};
-    for (const r of rulesSpec.rules) validateExtraRule(r, policies, ruleProviders);
-    prependRules(config, rulesSpec.rules);
+  let ruleProviders = object(config['rule-providers']) ? config['rule-providers'] : {};
+  if (ownAdditions.count || extraProviderEntries.length) {
+    ruleProviders = { ...ruleProviders };
+    for (const [name, entry] of Object.entries(ownAdditions.ruleProviders)) {
+      if (Object.hasOwn(ruleProviders, name)) fail('own_rule_provider_name_conflict');
+      ruleProviders[name] = entry;
+    }
+    for (const [name, entry] of extraProviderEntries) {
+      if (Object.hasOwn(ruleProviders, name)) fail('extra_rule_provider_name_conflict');
+      ruleProviders[name] = structuredClone(entry);
+    }
+    config['rule-providers'] = ruleProviders;
   }
 
-  return { extra_nodes: clonedNodes.length, extra_rules: rulesSpec.rules.length };
+  const combinedRules = [];
+  const seenCombined = new Set();
+  for (const r of rulesSpec.rules) {
+    validateExtraRule(r, policies, ruleProviders);
+    if (!seenCombined.has(r)) { combinedRules.push(r); seenCombined.add(r); }
+  }
+  for (const r of ownAdditions.rules) {
+    try { validateExtraRule(r, policies, ruleProviders); }
+    catch { fail('own_rules_proxy_policy_not_found'); }
+    if (!seenCombined.has(r)) { combinedRules.push(r); seenCombined.add(r); }
+  }
+  if (combinedRules.length) prependRules(config, combinedRules);
+
+  return {
+    extra_nodes: clonedNodes.length,
+    extra_rules: rulesSpec.rules.length,
+    ...(extraProviderEntries.length ? { extra_rule_providers: extraProviderEntries.length } : {}),
+    ...(ownAdditions.count ? { own_rule_providers: ownAdditions.count } : {}),
+  };
 }

@@ -2,6 +2,7 @@ import { timingSafeEqual, createHash } from 'node:crypto';
 import { readBoundedText } from './body.js';
 import { diagnosticAsset } from './diagnostics-page.js';
 import { compileExtraNodes, compileExtraRules, applyExtras } from './extra.js';
+import generatedRules from './generated-rules.json' with { type: 'json' };
 import {
   ENGINE, SafeError, fail, object, text, parseIPv4, publicHostname, encodeUtf8, parseYaml, buildComplete, serialize,
 } from './core.js';
@@ -51,7 +52,10 @@ export function settings(env) {
     && cachedSettingsEntry.allowedPorts === env.SUBSCRIPTION_ALLOWED_PORTS
     && cachedSettingsEntry.timeoutRaw === env.UPSTREAM_TIMEOUT_SECONDS
     && cachedSettingsEntry.uaRaw === env.PROVIDER_USER_AGENT
-    && cachedSettingsEntry.cacheTtlRaw === env.CACHE_TTL_SECONDS) {
+    && cachedSettingsEntry.cacheTtlRaw === env.CACHE_TTL_SECONDS
+    && cachedSettingsEntry.ownRulesEnabledRaw === env.OWN_RULES_ENABLED
+    && cachedSettingsEntry.ownRulesProxyPolicyRaw === env.OWN_RULES_PROXY_POLICY
+    && cachedSettingsEntry.rulesBaseUrlRaw === env.RULES_BASE_URL) {
     return cachedSettingsEntry.config;
   }
   const token = env.SUBSCRIPTION_TOKEN;
@@ -76,7 +80,33 @@ export function settings(env) {
   if ((ttlStr !== '' && !/^(?:0|[1-9][0-9]{0,3})$/.test(ttlStr)) || !Number.isInteger(cacheTtl) || cacheTtl < 0 || cacheTtl > 3600) {
     fail('invalid_cache_ttl');
   }
-  const config = { token, tokenHash: sha256(token), api: api.origin, hosts, ports, timeout, ua, cacheTtl };
+  const rawOwnEnabled = String(env.OWN_RULES_ENABLED ?? '').trim().toLowerCase();
+  let ownRulesEnabled = false;
+  if (rawOwnEnabled === '' || rawOwnEnabled === 'false' || rawOwnEnabled === '0') ownRulesEnabled = false;
+  else if (rawOwnEnabled === 'true' || rawOwnEnabled === '1') ownRulesEnabled = true;
+  else fail('invalid_own_rules_enabled');
+  const rawProxyPolicy = env.OWN_RULES_PROXY_POLICY;
+  const ownRulesProxyPolicy = rawProxyPolicy === undefined || rawProxyPolicy === null || String(rawProxyPolicy).trim() === ''
+    ? '🚀 节点选择' : String(rawProxyPolicy).trim();
+  if (ownRulesProxyPolicy.length > 256 || /[\x00-\x1f\x7f,]/.test(ownRulesProxyPolicy)) {
+    fail('invalid_own_rules_proxy_policy');
+  }
+  const rawRulesBaseUrl = env.RULES_BASE_URL;
+  const rulesBaseUrl = rawRulesBaseUrl === undefined || rawRulesBaseUrl === null
+    ? '' : String(rawRulesBaseUrl).trim().replace(/\/+$/, '');
+  if (rulesBaseUrl) {
+    if (rulesBaseUrl.length > 2048 || /[\x00-\x20\x7f\\]/.test(rulesBaseUrl)) fail('invalid_rules_base_url');
+    let parsedBase;
+    try { parsedBase = new URL(rulesBaseUrl); } catch { fail('invalid_rules_base_url'); }
+    if ((parsedBase.protocol !== 'https:' && parsedBase.protocol !== 'http:')
+      || parsedBase.username || parsedBase.password || parsedBase.search || parsedBase.hash) {
+      fail('invalid_rules_base_url');
+    }
+  }
+  const config = {
+    token, tokenHash: sha256(token), api: api.origin, hosts, ports, timeout, ua, cacheTtl,
+    ownRulesEnabled, ownRulesProxyPolicy, rulesBaseUrl,
+  };
   cachedSettingsEntry = {
     token: env.SUBSCRIPTION_TOKEN,
     apiBase: env.PROVIDER_API_BASE,
@@ -85,6 +115,9 @@ export function settings(env) {
     timeoutRaw: env.UPSTREAM_TIMEOUT_SECONDS,
     uaRaw: env.PROVIDER_USER_AGENT,
     cacheTtlRaw: env.CACHE_TTL_SECONDS,
+    ownRulesEnabledRaw: env.OWN_RULES_ENABLED,
+    ownRulesProxyPolicyRaw: env.OWN_RULES_PROXY_POLICY,
+    rulesBaseUrlRaw: env.RULES_BASE_URL,
     config,
   };
   return config;
@@ -106,15 +139,17 @@ export function authorized(request, config, queryAllowed, parsedUrl = new URL(re
 
 let cachedEdgeKeyEntry = null;
 
-// Private synthetic cache key derived from secret, provider, extras & TTL fingerprint; never embeds raw secrets.
-function buildEdgeCacheRequest(env, config) {
+// Private synthetic cache key derived from secret, provider, extras, rules manifest & TTL fingerprint; never embeds raw secrets.
+function buildEdgeCacheRequest(env, config, rulesOrigin = '', rulesDigest = '') {
   const email = String(env.PROVIDER_EMAIL ?? '');
   const password = String(env.PROVIDER_PASSWORD ?? '');
   const extraNodes = String(env.EXTRA_NODES_YAML ?? '');
   const extraRules = String(env.EXTRA_RULES_YAML ?? '');
+  const effectiveBase = config.ownRulesEnabled ? (config.rulesBaseUrl || (rulesOrigin ? `${rulesOrigin}/rules` : '')) : '';
   if (!cachedEdgeKeyEntry || cachedEdgeKeyEntry.config !== config
     || cachedEdgeKeyEntry.email !== email || cachedEdgeKeyEntry.password !== password
-    || cachedEdgeKeyEntry.extraNodes !== extraNodes || cachedEdgeKeyEntry.extraRules !== extraRules) {
+    || cachedEdgeKeyEntry.extraNodes !== extraNodes || cachedEdgeKeyEntry.extraRules !== extraRules
+    || cachedEdgeKeyEntry.effectiveBase !== effectiveBase || cachedEdgeKeyEntry.rulesDigest !== rulesDigest) {
     const fingerprint = createHash('sha256')
       // Invalidate entries generated before provider HTTP URLs were preserved.
       .update(ENGINE).update('\0provider-scheme-v1')
@@ -128,9 +163,13 @@ function buildEdgeCacheRequest(env, config) {
       .update('\0').update(String(config.cacheTtl))
       .update('\0').update(extraNodes)
       .update('\0').update(extraRules)
+      .update('\0').update(String(config.ownRulesEnabled))
+      .update('\0').update(config.ownRulesProxyPolicy)
+      .update('\0').update(effectiveBase)
+      .update('\0').update(rulesDigest)
       .digest('hex');
     cachedEdgeKeyEntry = {
-      config, email, password, extraNodes, extraRules,
+      config, email, password, extraNodes, extraRules, effectiveBase, rulesDigest,
       url: 'https://cache.own-trans.internal/v1/subscription/' + fingerprint,
     };
   }
@@ -169,8 +208,16 @@ export function subscriptionUrl(value, config, onTarget = () => {}, onRejectedHo
   return url.href;
 }
 
-export async function generate(env, config, fetcher = fetch, mode = 'full') {
+export async function generate(env, config, fetcher = fetch, mode = 'full', runtimeOptions = {}) {
   text(env.PROVIDER_EMAIL); text(env.PROVIDER_PASSWORD);
+  const rulesManifest = runtimeOptions.rulesManifest ?? generatedRules;
+  const rulesOrigin = runtimeOptions.rulesOrigin ?? '';
+  const ownRulesOptions = config.ownRulesEnabled ? {
+    enabled: true,
+    manifest: rulesManifest,
+    baseUrl: config.rulesBaseUrl || (rulesOrigin ? `${rulesOrigin}/rules` : ''),
+    proxyPolicy: config.ownRulesProxyPolicy,
+  } : null;
   const stages = {}, timings = {}, upstreamBytes = {}, completed = [];
   let activeStage = 'login', inputBytes = 0, outputBytes = 0, subscribeAttempts = 0;
   let report, subscriptionTarget, parsePath, rejectedHost;
@@ -287,11 +334,18 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
     start = performance.now();
     const built = buildComplete(info.uuid, nodes, official);
     const full = built.config;
-    const extraCounts = applyExtras(full, extraNodesSpec, extraRulesSpec);
+    const extraCounts = applyExtras(full, extraNodesSpec, extraRulesSpec, ownRulesOptions);
+    const hasExtraCounts = extraCounts.extra_nodes || extraCounts.extra_rules
+      || extraCounts.extra_rule_providers || extraCounts.own_rule_providers;
     report = {
       ...built.report,
       total: full.proxies.length,
-      ...(extraCounts.extra_nodes || extraCounts.extra_rules ? extraCounts : {}),
+      ...(hasExtraCounts ? {
+        extra_nodes: extraCounts.extra_nodes,
+        extra_rules: extraCounts.extra_rules,
+        ...(extraCounts.extra_rule_providers ? { extra_rule_providers: extraCounts.extra_rule_providers } : {}),
+        ...(extraCounts.own_rule_providers ? { own_rule_providers: extraCounts.own_rule_providers } : {}),
+      } : {}),
     };
     timings.node_merge_wall_ms = performance.now() - start;
     completeOnce('node_merge');
@@ -311,7 +365,7 @@ export async function generate(env, config, fetcher = fetch, mode = 'full') {
   }
 }
 
-export function createWorker(fetcher = fetch, cacheOverride) {
+export function createWorker(fetcher = fetch, cacheOverride, rulesManifestOverride) {
   return {
     async fetch(request, env, ctx) {
       const url = new URL(request.url);
@@ -329,12 +383,15 @@ export function createWorker(fetcher = fetch, cacheOverride) {
           return json({ error: 'invalid_diagnostic_mode' }, 400);
         }
 
+        const rulesManifest = rulesManifestOverride ?? generatedRules;
+        const rulesDigest = config.ownRulesEnabled ? String(rulesManifest?.digest ?? '') : '';
+
         // Optional short-lived PoP edge cache (opt-in via CACHE_TTL_SECONDS > 0).
         // Checked strictly AFTER token authentication; /probe always runs live.
         const edgeCache = cacheOverride !== undefined ? cacheOverride : (globalThis.caches?.default ?? null);
         let cacheReq = null;
         if (isSubscription && config.cacheTtl > 0 && edgeCache) {
-          cacheReq = buildEdgeCacheRequest(env, config);
+          cacheReq = buildEdgeCacheRequest(env, config, url.origin, rulesDigest);
           try {
             const hit = await edgeCache.match(cacheReq);
             if (hit) {
@@ -353,7 +410,13 @@ export function createWorker(fetcher = fetch, cacheOverride) {
           } catch { /* cache errors fall back transparently to live generation */ }
         }
 
-        const result = await generate(env, config, fetcher, isSubscription ? 'full' : (modes[0] ?? 'full'));
+        const result = await generate(
+          env,
+          config,
+          fetcher,
+          isSubscription ? 'full' : (modes[0] ?? 'full'),
+          { rulesOrigin: url.origin, rulesManifest },
+        );
         if (!isSubscription) return json({ ok: true, ...result.diagnostics });
 
         const addedHeader = String(result.diagnostics.report.added);

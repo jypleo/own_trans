@@ -321,3 +321,39 @@ rules:
 
 - **快速校验**：保存后打开 `/diagnostics` 页面点击「运行一次」，若报告成功且 `report` 中显示 `"extra_nodes": N, "extra_rules": M`，即代表全部自定义配置已合并生效；若语法或链接参数有误，会在发起上游登录前（`active_stage: "extra_config"`）或合并阶段直接给出精确到第几项的脱敏错误码（如 `extra_nodes_item_2_...`），不触发上游登录风控。
 - **CPU 表现**：两个 YAML 在 Isolate 内存中按文本自动缓存预编译结果，且前置规则直接拼接在已校验的官方 `rules:` 文本块头部，数千条官方规则依然保持零数组物化、零 `JSON.stringify` 原文直通。
+
+## 12. 统一静态规则库与 `rule-providers` 自动注入（路线 B）
+
+仓库根目录的 `rules/` 目录作为所有 OpenClash 路由器与本 Worker 共享的**唯一规则源**（请勿提交家庭/公司内网等敏感信息），完整维护说明见 [rules/README.md](../../rules/README.md)。
+
+### 1. 同域名零 CPU 静态托管
+
+`scripts/build-rules.js` 会在 `npm test`、`npm run build`、`npm run deploy`、`wrangler dev` 之前自动校验 `rules/*.yaml`，生成：
+
+- `public/rules/*.yaml` 和 `public/rules/manifest.json`（通过 Wrangler `assets` 部署为 Cloudflare Workers Static Assets，免鉴权、边缘缓存、不消耗 Worker CPU）
+- `src/generated-rules.json`（仅记录元信息与哈希摘要，供 Worker 零网络请求读取）
+
+任何使用**其他机场订阅**的 OpenClash 路由器，只需在配置覆写里一次性引用：
+
+- `https://你的Worker域名/rules/reject.yaml`
+- `https://你的Worker域名/rules/direct.yaml`
+- `https://你的Worker域名/rules/proxy.yaml`
+
+### 2. `own_trans` Cloudflare 版自动注入
+
+| 变量 | 说明 |
+| --- | --- |
+| `OWN_RULES_ENABLED` | 默认 `"false"`（保持旧行为不变）；设为 `"true"` 后，自动向订阅注入非空的 `own-reject`、`own-direct`、`own-proxy` `rule-providers` 及前置 `RULE-SET` 规则 |
+| `OWN_RULES_PROXY_POLICY` | 可选，默认 `"🚀 节点选择"`，控制 `own-proxy` 指向的策略组或节点 |
+| `RULES_BASE_URL` | 可选，默认自动使用当前 Worker 请求的 `https://你的Worker域名/rules` |
+
+此外，`EXTRA_RULES_YAML` Secret 现在也支持顶层 `rule-providers:` 字段，可直接合并自定义或第三方 `rule-provider`，并在 `rules:` 中通过 `RULE-SET` 引用（`EXTRA_RULES_YAML` 中的规则优先级高于自动注入的 `own-*` 规则）。
+
+### 3. 开启 GitHub Actions 自动部署（可选）
+
+仓库已提供 `.github/workflows/cloudflare-deploy.yml`。默认不会在无 Secret 时触发失败；需要 `git push` 改规则后自动部署到 Cloudflare 时：
+
+1. 在 GitHub 仓库 → **Settings → Secrets and variables → Actions → Secrets** 添加 `CLOUDFLARE_API_TOKEN`（需 Workers Scripts 编辑权限）和 `CLOUDFLARE_ACCOUNT_ID`。
+2. 在 **Variables** 添加 `CF_DEPLOY_ENABLED` = `true`。
+
+之后每次修改 `rules/` 或 `experiments/cloudflare-js/` 并推送到 `main`，都会自动校验、测试、冒烟并发布到 Cloudflare。

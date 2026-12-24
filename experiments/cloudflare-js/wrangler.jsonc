@@ -8,5 +8,18 @@
   "workers_dev": true,
   "preview_urls": false,
   "observability": { "enabled": false },
-  "vars": { "UPSTREAM_TIMEOUT_SECONDS": "120", "CACHE_TTL_SECONDS": "180" }
+  "build": {
+    "command": "node scripts/build-rules.js",
+    "watch_dir": "../../rules"
+  },
+  "assets": {
+    "directory": "./public",
+    "html_handling": "none",
+    "not_found_handling": "none"
+  },
+  "vars": {
+    "UPSTREAM_TIMEOUT_SECONDS": "120",
+    "CACHE_TTL_SECONDS": "180",
+    "OWN_RULES_ENABLED": "false"
+  }
 }
